@@ -1,0 +1,38 @@
+{
+    "name": "Demo",
+    "version": "1.0",
+    "status": "stable",
+    "type": "modules",
+    "package": "com.smartinfologiks.demo",
+    "description": "Plugin for Demo",
+    "keywords": "logiks,demo",
+    "license": "SILK",
+    "marketid": "com.smartinfologiks.demo",
+    "homepage": "https:\/\/smartinfologiks@bitbucket.org\/silkprojects\/demo.git",
+    "bugs": "https:\/\/support.smartinfologiks.com",
+    "private": true,
+    "dependencies": {
+        "core": "+4.0.0",
+        "module-a": "+1.0.0",
+        "module-b": "+2.0.0"
+    },
+    "repository": {
+        "url": "https:\/\/smartinfologiks@bitbucket.org\/silkprojects\/demo.git",
+        "type": "git"
+    },
+    "authors": [
+        {
+            "name": "SmartinfoLogiks Team",
+            "email": "admin@smartinfologiks.com",
+            "authorid": "silkadmin"
+        }
+    ],
+    "plugins": ["demo"],
+    "policies": {
+        "demo.allow.access": "true",
+        "demo.tab.access": "false",
+        "demo.create.access": "false",
+        "demo.view.access": "false",
+        "demo.update.access": "false"
+    }
+}

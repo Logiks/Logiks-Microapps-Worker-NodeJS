@@ -1,0 +1,14 @@
+{
+    "name": "Express Demo",
+    "version": "1.0",
+    "type": "modules",
+    "package": "com.smartinfologiks.express_demo",
+    "description": "Unmodified Express app running inside a Microapp plugin",
+    "private": true,
+    "dependencies": { "express": "^4.21.0" },
+    "express": {
+        "entry": "app.js",
+        "public": "public"
+    },
+    "policies": {}
+}

@@ -443,6 +443,20 @@ function loadPluginRoutes(broker, pluginName, routeConfig) {
 		}
 	}
 
+	//Express plugins: run an unmodified Express app inside this plugin (see helpers/expressbridge.js)
+	try {
+		const expressConf = PLUGIN_CONFIGS[pluginName]?.CONFIG?.express;
+		if(expressConf) {
+			Object.assign(
+				serviceSchema.actions,
+				EXPRESSBRIDGE.buildActions(pluginName, expressConf, LOGIKS_CONFIG.ROOT_PATH+`/plugins/${pluginName}/`)
+			);
+			log_info(`Express app bridged for plugin ${pluginName}`);
+		}
+	} catch (err) {
+		log_error(`Express bridge failed for ${pluginName}`, err);
+	}
+
 	//add the api file functions to services for calling across system but don't expose them as API
 	try {
 		if(APPINDEX.CONTROLLERS[pluginName.toUpperCase()]) {

@@ -1,0 +1,400 @@
+diff --git a/Readme_express.md b/Readme_express.md
+new file mode 100644
+index 0000000..ff4ee1f
+--- /dev/null
++++ b/Readme_express.md
+@@ -0,0 +1,16 @@
++# Running Express apps as Microapp plugins
++
++1. Copy your Express project into `plugins/<id>/` with a `logiks.json` that has:
++   `"dependencies": {"express": "^4"}` (plus any other npm packages) and
++   `"express": {"entry": "app.js", "public": "public"}`.
++2. In `app.js` replace `app.listen(...)` with `module.exports = app`.
++3. Use relative URLs or `req.headers["x-forwarded-prefix"]` for links/assets (the app is mounted at `/api/services/<id>`).
++4. Available on every request: `req.user` (from `ctx.meta.user`), `req.microapp` (`pluginID`, `base`, `ctx`, `call`, `helper`, `controller`).
++
++Gateway (AppServer) requirement: pass request info to the worker in `onBeforeCall`:
++
++    ctx.meta.$http = { headers: req.headers, query: req.query, ip: req.socket.remoteAddress };
++
++Notes: the app instance is bridge-only (don't also `listen()` it in the same process);
++files in `public/` are served by a fast path (Buffer, ETag/304, traversal-safe, max 2 MB by default, larger files fall through to the app);
++multipart uploads, WebSockets and SSE are not supported by this bridge.
+diff --git a/examples/express_demo/app.js b/examples/express_demo/app.js
+new file mode 100644
+index 0000000..89cd8d6
+--- /dev/null
++++ b/examples/express_demo/app.js
+@@ -0,0 +1,30 @@
++// A plain Express app. The only change from standalone: export it instead of calling listen().
++const express = require("express");
++const app = express();
++
++app.use(express.json());
++app.use(express.urlencoded({ extended: true }));
++
++// X-Forwarded-Prefix is set by the Logiks bridge (standard header, works behind any proxy)
++app.use((req, res, next) => {
++    res.locals.base = req.headers["x-forwarded-prefix"] || "";
++    next();
++});
++
++app.get("/", (req, res) => {
++    res.send(`<!doctype html><html><head>
++      <link rel="stylesheet" href="${res.locals.base}/css/app.css"></head>
++      <body><h1>Express inside Logiks</h1>
++      <p>user: ${req.user ? req.user.name : "anonymous"}</p>
++      <a href="${res.locals.base}/api/hello?name=BKM">hello</a></body></html>`);
++});
++
++app.get("/api/hello", (req, res) => res.json({ hello: req.query.name || "world", base: res.locals.base }));
++app.post("/api/echo", (req, res) => res.status(201).json({ got: req.body }));
++app.post("/form", (req, res) => res.json({ form: req.body }));
++app.get("/redirect", (req, res) => res.redirect(res.locals.base + "/api/hello"));
++app.get("/cookie", (req, res) => { res.cookie("sid", "abc", { httpOnly: true }); res.json({ ok: true }); });
++app.get("/boom", (req, res, next) => next(new Error("boom")));
++app.get("/ctx", async (req, res) => res.json({ plugin: req.microapp.pluginID, hasCall: typeof req.microapp.call }));
++
++module.exports = app;
+diff --git a/examples/express_demo/logiks.json b/examples/express_demo/logiks.json
+new file mode 100644
+index 0000000..ca770c4
+--- /dev/null
++++ b/examples/express_demo/logiks.json
+@@ -0,0 +1,14 @@
++{
++    "name": "Express Demo",
++    "version": "1.0",
++    "type": "modules",
++    "package": "com.smartinfologiks.express_demo",
++    "description": "Unmodified Express app running inside a Microapp plugin",
++    "private": true,
++    "dependencies": { "express": "^4.21.0" },
++    "express": {
++        "entry": "app.js",
++        "public": "public"
++    },
++    "policies": {}
++}
+diff --git a/examples/express_demo/public/css/app.css b/examples/express_demo/public/css/app.css
+new file mode 100644
+index 0000000..22d7375
+--- /dev/null
++++ b/examples/express_demo/public/css/app.css
+@@ -0,0 +1 @@
++body{font-family:sans-serif;background:#eef}
+diff --git a/examples/express_demo/public/logo.png b/examples/express_demo/public/logo.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..3aa6bc3f495399fb7c4e8a502da3b8ffe6ad645e
+GIT binary patch
+literal 12
+TcmeAS@N?(olHy|c&+rcb6zT(~
+
+literal 0
+HcmV?d00001
+
+diff --git a/helpers/expressbridge.js b/helpers/expressbridge.js
+new file mode 100644
+index 0000000..d59d524
+--- /dev/null
++++ b/helpers/expressbridge.js
+@@ -0,0 +1,260 @@
++/*
++ * Express Bridge
++ *
++ * Lets an unmodified Express app run inside a Logiks Microapp plugin.
++ * The worker has no HTTP server: requests arrive from the AppServer gateway as Moleculer
++ * actions. This helper turns each action call into a simulated HTTP request
++ * (via light-my-request), runs it through the plugin's Express app, and maps the
++ * response back to the gateway (status, headers, body) using moleculer-web's ctx.meta.$* fields.
++ *
++ * Plugin opt-in (plugins/<id>/logiks.json):
++ *   "express": {
++ *       "entry": "app.js",              // file exporting the Express app (module.exports = app)
++ *       "public": "public",             // optional static folder, served before the app (fast path)
++ *       "maxStaticBytes": 2097152,      // larger files fall through to the app
++ *       "cacheControl": "public, max-age=300",
++ *       "methods": ["GET","POST","PUT","PATCH","DELETE"],
++ *       "authenticate": false           // optional: true => 401 unless the gateway supplied a user
++ *   }
++ *
++ * Gateway contract (recommended, see Readme_express.md): set ctx.meta.$http in onBeforeCall
++ *   ctx.meta.$http = { headers: req.headers, url: req.originalUrl, query: req.$params-ish, ip: ... }
++ * Without it the bridge falls back to ctx.meta.$requestHeaders / params.$req and merged params.
++ *
++ * @author : Logiks Team
++ */
++
++const path = require("path");
++const fs = require("fs");
++const crypto = require("crypto");
++
++const DEFAULT_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"];
++const HOP_HEADERS = ["content-length", "transfer-encoding", "connection", "keep-alive", "date"];
++const WILDCARD_KEYS = ["0", "path", "$req", "$res"];
++
++let inject = null;
++let mime = null;
++
++function lib() {
++    if (!inject) inject = require("light-my-request");
++    if (!mime) mime = require("mime-types");
++}
++
++module.exports = {
++
++    initialize: function () {},
++
++    /**
++     * Build Moleculer actions for an express plugin.
++     * Returns an object of actions to merge into the plugin's service schema.
++     */
++    buildActions: function (pluginID, conf, pluginDir) {
++        lib();
++
++        conf = Object.assign({
++            entry: "app.js",
++            public: "public",
++            maxStaticBytes: 2 * 1024 * 1024,
++            cacheControl: "public, max-age=300",
++            methods: DEFAULT_METHODS,
++            authenticate: false
++        }, conf || {});
++
++        const entryFile = path.resolve(pluginDir, conf.entry);
++        if (!fs.existsSync(entryFile)) {
++            throw new Error(`Express entry not found for plugin ${pluginID}: ${conf.entry}`);
++        }
++        const loaded = require(entryFile);
++        const app = (typeof loaded === "function") ? loaded : (loaded && loaded.app);
++        if (typeof app !== "function") {
++            throw new Error(`Express entry for ${pluginID} must export the app (module.exports = app)`);
++        }
++
++        prepareExpress(app);
++
++        const publicDir = conf.public ? path.resolve(pluginDir, conf.public) : null;
++        const basePath = `/api/services/${pluginID}`;
++
++        const handler = async function (ctx, method) {
++            return handleRequest(ctx, method, { pluginID, app, conf, publicDir, basePath });
++        };
++
++        const actions = {};
++        conf.methods.forEach(function (m) {
++            const method = m.toUpperCase();
++            // plugin root and everything below it. path-to-regexp v8 syntax (moleculer-web 0.11):
++            // "{/*path}" is an optional wildcard, so one action covers /<plugin> and /<plugin>/a/b/c
++            actions[`express_${method}`] = {
++                rest: { method, fullPath: `${basePath}{/*path}` },
++                async handler(ctx) { return handler(ctx, method); }
++            };
++        });
++        return actions;
++    }
++};
++
++async function handleRequest(ctx, method, env) {
++    const { app, conf, publicDir, basePath, pluginID } = env;
++
++    const http = (ctx.meta && ctx.meta.$http) || {};
++    const params = ctx.params || {};
++
++    const headers = lowerKeys(
++        http.headers || (ctx.meta && ctx.meta.$requestHeaders) || (params.$req && params.$req.headers) || {}
++    );
++
++    //Sub path under the plugin
++    let sub = params["0"] != null ? params["0"] : (params.path != null ? params.path : "");
++    if (Array.isArray(sub)) sub = sub.join("/");
++    sub = String(sub).replace(/^\/+/, "");
++
++    //Split merged params into query/body
++    const rest = {};
++    Object.keys(params).forEach(k => { if (WILDCARD_KEYS.indexOf(k) < 0) rest[k] = params[k]; });
++
++    let query = http.query || null;
++    let body = undefined;
++    if (method === "GET" || method === "HEAD") {
++        if (!query) query = rest;
++    } else {
++        body = rest;
++        if (!query) query = {};
++    }
++
++    //Fast path for static files
++    if (method === "GET" && publicDir && sub.length > 0) {
++        const hit = serveStatic(ctx, publicDir, sub, headers, conf);
++        if (hit !== false) return hit;
++    }
++
++    //Build injected request
++    const user = (ctx.meta && (ctx.meta.user || ctx.meta.$user)) || null;
++    if (conf.authenticate && !user) {
++        ctx.meta.$statusCode = 401;
++        ctx.meta.$responseType = "application/json";
++        return Buffer.from(JSON.stringify({ status: "error", message: "Unauthorized" }));
++    }
++
++    const reqHeaders = Object.assign({}, headers);
++    reqHeaders["x-forwarded-prefix"] = basePath;
++    delete reqHeaders["content-length"];
++
++    const opts = {
++        method,
++        url: "/" + sub,
++        query,
++        headers: reqHeaders,
++        remoteAddress: http.ip || undefined
++    };
++    if (body !== undefined) {
++        const ct = String(reqHeaders["content-type"] || "");
++        if (ct.indexOf("application/x-www-form-urlencoded") === 0) {
++            opts.payload = new URLSearchParams(flatten(body)).toString();
++        } else {
++            opts.payload = JSON.stringify(body);
++            reqHeaders["content-type"] = "application/json";
++        }
++    }
++
++    const microapp = {
++        pluginID,
++        base: basePath,
++        ctx,
++        user,
++        call: (typeof _call === "function") ? _call : undefined,
++        helper: (typeof _helper === "function") ? _helper : undefined,
++        controller: (typeof _controller === "function") ? _controller : undefined
++    };
++
++    const res = await inject(function (req, res) {
++        req.user = user;
++        req.microapp = microapp;
++        res.locals = res.locals || {};
++        app(req, res);
++    }, opts);
++
++    return mapResponse(ctx, res);
++}
++
++function mapResponse(ctx, res) {
++    ctx.meta.$statusCode = res.statusCode;
++
++    const out = {};
++    Object.keys(res.headers).forEach(function (k) {
++        const key = k.toLowerCase();
++        if (HOP_HEADERS.indexOf(key) >= 0) return;
++        if (key === "content-type") return;
++        out[canonical(key)] = res.headers[k];
++    });
++
++    const ctype = res.headers["content-type"];
++    if (ctype) ctx.meta.$responseType = ctype;
++    if (Object.keys(out).length) ctx.meta.$responseHeaders = out;
++    if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
++        ctx.meta.$location = res.headers.location;
++    }
++
++    return res.rawPayload;
++}
++
++function serveStatic(ctx, publicDir, sub, reqHeaders, conf) {
++    let rel;
++    try { rel = decodeURIComponent(sub); } catch (e) { return false; }
++    if (rel.indexOf("\0") >= 0) return false;
++
++    const file = path.resolve(publicDir, rel);
++    //path traversal guard
++    if (file !== publicDir && file.indexOf(publicDir + path.sep) !== 0) return false;
++
++    let st;
++    try { st = fs.statSync(file); } catch (e) { return false; }
++    if (!st.isFile() || st.size > conf.maxStaticBytes) return false;
++
++    const etag = 'W/"' + crypto.createHash("md5").update(`${st.size}-${st.mtimeMs}`).digest("hex") + '"';
++    const headers = {
++        "ETag": etag,
++        "Last-Modified": st.mtime.toUTCString(),
++        "Cache-Control": conf.cacheControl
++    };
++    ctx.meta.$responseHeaders = headers;
++    ctx.meta.$responseType = mime.lookup(file) || "application/octet-stream";
++
++    if (reqHeaders["if-none-match"] === etag) {
++        ctx.meta.$statusCode = 304;
++        return Buffer.alloc(0);
++    }
++    ctx.meta.$statusCode = 200;
++    return fs.readFileSync(file);
++}
++
++/*
++ * light-my-request only auto-detects Express when the app itself is passed to inject().
++ * We pass a wrapper (to attach req.user / req.microapp), so do the same prototype re-link once here.
++ * Consequence: this app instance is bridge-only; do not also app.listen() it in the same process.
++ */
++function prepareExpress(app) {
++    if (app.__logiksBridged) return;
++    if (app.request && app.request.app === app) {
++        const Request = require("light-my-request/lib/request");
++        const Response = require("light-my-request/lib/response");
++        Object.setPrototypeOf(Object.getPrototypeOf(app.request), Request.prototype);
++        Object.setPrototypeOf(Object.getPrototypeOf(app.response), Response.prototype);
++    }
++    app.__logiksBridged = true;
++}
++
++function lowerKeys(obj) {
++    const o = {};
++    Object.keys(obj || {}).forEach(k => { o[k.toLowerCase()] = obj[k]; });
++    return o;
++}
++
++function canonical(h) {
++    return h.split("-").map(p => p.charAt(0).toUpperCase() + p.slice(1)).join("-");
++}
++
++function flatten(obj) {
++    const o = {};
++    Object.keys(obj).forEach(k => { o[k] = (typeof obj[k] === "object") ? JSON.stringify(obj[k]) : String(obj[k]); });
++    return o;
++}
+diff --git a/helpers/plugins.js b/helpers/plugins.js
+index be47631..96fed16 100644
+--- a/helpers/plugins.js
++++ b/helpers/plugins.js
+@@ -443,6 +443,20 @@ function loadPluginRoutes(broker, pluginName, routeConfig) {
+ 		}
+ 	}
+ 
++	//Express plugins: run an unmodified Express app inside this plugin (see helpers/expressbridge.js)
++	try {
++		const expressConf = PLUGIN_CONFIGS[pluginName]?.CONFIG?.express;
++		if(expressConf) {
++			Object.assign(
++				serviceSchema.actions,
++				EXPRESSBRIDGE.buildActions(pluginName, expressConf, LOGIKS_CONFIG.ROOT_PATH+`/plugins/${pluginName}/`)
++			);
++			log_info(`Express app bridged for plugin ${pluginName}`);
++		}
++	} catch (err) {
++		log_error(`Express bridge failed for ${pluginName}`, err);
++	}
++
+ 	//add the api file functions to services for calling across system but don't expose them as API
+ 	try {
+ 		if(APPINDEX.CONTROLLERS[pluginName.toUpperCase()]) {
+diff --git a/package.json b/package.json
+index 9666c6e..0fe8778 100644
+--- a/package.json
++++ b/package.json
+@@ -17,7 +17,9 @@
+     "axios": "^1.10.0",
+     "dotenv": "^17.0.1",
+     "ioredis": "^5.6.1",
++    "light-my-request": "^6.8.1",
+     "lodash": "^4.17.21",
++    "mime-types": "^3.0.2",
+     "moleculer": "^0.15.0",
+     "moleculer-web": "^0.11.0",
+     "moment": "^2.30.1",
