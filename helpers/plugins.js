@@ -228,6 +228,18 @@ async function fetchFile(pluginID, folder, file) {
 	} return false;
 }
 
+//Resolves a requested folder/file inside baseDir.
+//Returns null for anything that could leave baseDir, and for hidden files such as .env
+function resolveWithin(baseDir, folder, file) {
+	const parts = [folder || "", file];
+	for(const part of parts) {
+		if(typeof part !== "string" || part.includes("\0") || path.isAbsolute(part)) return null;
+		if(part.split(/[\/\\]/).some(seg => seg.startsWith("."))) return null;
+	}
+	const target = path.resolve(baseDir, ...parts);
+	return target.startsWith(path.resolve(baseDir) + path.sep) ? target : null;
+}
+
 function loadPluginRoutes(broker, pluginName, routeConfig) {
 	// if (!broker.getLocalService(pluginName)) {
 	// 	throw new LogiksError(
@@ -303,14 +315,15 @@ function loadPluginRoutes(broker, pluginName, routeConfig) {
 			// console.log("SOURCE_CALLED", pluginName, ctx.params);
 			log_info("SOURCE_CALLED", pluginName, ctx.params);
 
+			const pluginDir = path.join(LOGIKS_CONFIG.ROOT_PATH, "plugins", pluginName);
 			const FILES = [
-				`plugins/${pluginName}/${ctx.params.folder}/${ctx.params.file}`,
-				`plugins/${pluginName}/${ctx.params.folder}/${ctx.params.file.replace('.js', ".jsx")}`,
-				`plugins/${pluginName}/${ctx.params.folder}/${ctx.params.file.replace('_mapp', '')}`,
-				`plugins/${pluginName}/${ctx.params.folder}/${ctx.params.file.replace('_mapp', '').replace('.js', ".jsx")}`,
+				ctx.params.file,
+				ctx.params.file.replace('.js', ".jsx"),
+				ctx.params.file.replace('_mapp', ''),
+				ctx.params.file.replace('_mapp', '').replace('.js', ".jsx"),
 			].filter((value, index, self) => {
 				return self.indexOf(value) === index;
-			});
+			}).map(file => resolveWithin(pluginDir, ctx.params.folder, file));
 			// log_info("FILES", FILES);
 			
 			if(ctx.params?.params?.recache || ctx.params?.params?.recache==="true") {
@@ -338,7 +351,7 @@ function loadPluginRoutes(broker, pluginName, routeConfig) {
 								if(temp) sourceData = temp;
 							} catch(e) {log_error(e)}
 							try {
-								const fileScript = `plugins/${pluginName}/${ctx.params.folder}/${ctx.params.file.replace('.json', '.js')}`;
+								const fileScript = resolveWithin(pluginDir, ctx.params.folder, ctx.params.file.replace('.json', '.js'));
 								if(fs.existsSync(fileScript)) {
 									var scriptData = fs.readFileSync(fileScript, "utf8");
 									sourceData.script = Buffer.from(scriptData).toString('base64');
@@ -373,28 +386,13 @@ function loadPluginRoutes(broker, pluginName, routeConfig) {
 			folder: "string",
 		},
 		async handler(ctx) {
-			var ext = ctx.params.file.split(".");
-			ext = ext[ext.length-1];
+			const wwwDir = path.join(LOGIKS_CONFIG.ROOT_PATH, "plugins", pluginName, "www");
+			const sourceFile = resolveWithin(wwwDir, ctx.params.folder, ctx.params.file);
 
-			if(ctx.params.folder && ctx.params.folder.length>0) {
-				const sourceFile = `plugins/${pluginName}/www/${ctx.params.folder}/${ctx.params.file}`;
-			
-				if(fs.existsSync(sourceFile)) {
-					var sourceData = fs.readFileSync(sourceFile, "utf8");
-					return sourceData;
-				} else {
-					return "";
-				}
-			} else {
-				const sourceFile = `plugins/${pluginName}/www/${ctx.params.file}`;
-			
-				if(fs.existsSync(sourceFile)) {
-					var sourceData = fs.readFileSync(sourceFile, "utf8");
-					return sourceData;
-				} else {
-					return "";
-				}
+			if(sourceFile && fs.existsSync(sourceFile)) {
+				return fs.readFileSync(sourceFile, "utf8");
 			}
+			return "";
 		}
 	}
 
@@ -408,28 +406,13 @@ function loadPluginRoutes(broker, pluginName, routeConfig) {
 			folder: "string",
 		},
 		async handler(ctx) {
-			var ext = ctx.params.file.split(".");
-			ext = ext[ext.length-1];
+			const assetsDir = path.join(LOGIKS_CONFIG.ROOT_PATH, "assets");
+			const sourceFile = resolveWithin(assetsDir, ctx.params.folder, ctx.params.file);
 
-			if(ctx.params.folder && ctx.params.folder.length>0) {
-				const sourceFile = `assets/${ctx.params.folder}/${ctx.params.file}`;
-			
-				if(fs.existsSync(sourceFile)) {
-					var sourceData = fs.readFileSync(sourceFile, "utf8");
-					return sourceData;
-				} else {
-					return "";
-				}
-			} else {
-				const sourceFile = `assets/${ctx.params.file}`;
-			
-				if(fs.existsSync(sourceFile)) {
-					var sourceData = fs.readFileSync(sourceFile, "utf8");
-					return sourceData;
-				} else {
-					return "";
-				}
+			if(sourceFile && fs.existsSync(sourceFile)) {
+				return fs.readFileSync(sourceFile, "utf8");
 			}
+			return "";
 		}
 	}
 
