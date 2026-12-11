@@ -7,6 +7,7 @@ const { execSync } = require("child_process");
 
 var PLUGIN_REQUIRE = false;
 
+const RELOADING = {};     //pluginID -> the reload that is going on or was last
 const PLUGIN_CATALOG = {};
 const PLUGIN_CONFIGS = {};
 var PLUGIN_POLICIES = {};
@@ -112,45 +113,121 @@ module.exports = {
     activatePlugins: async function(broker) {
         const plugins = Object.keys(PLUGIN_CATALOG);
         for(var i=0;i<plugins.length;i++) {
-            const pluginID = plugins[i];
-            const pluginConfig = PLUGIN_CATALOG[pluginID];
-
-            //To Activate below files + other services
-			console.log("\x1b[33m%s\x1b[0m", `Activating Plugin - ${pluginID}`);
-
-			//api
-            const apiFile = LOGIKS_CONFIG.ROOT_PATH+`/plugins/${pluginID}/api.js`;
-            if(fs.existsSync(apiFile)) {
-                try {
-                    APPINDEX.CONTROLLERS[pluginID.toUpperCase()] = require(apiFile);
-					global[pluginID.toUpperCase()] = APPINDEX.CONTROLLERS[pluginID.toUpperCase()];
-                } catch(e) {
-                    log_error(e);
-                }
-            }
-
-            //routes
-            const routeFile = LOGIKS_CONFIG.ROOT_PATH+`/plugins/${pluginID}/routes.json`;
-            if(fs.existsSync(routeFile)) {
-                try {
-                    const tempConfig = JSON.parse(fs.readFileSync(routeFile, "utf8"));
-                    loadPluginRoutes(broker, pluginID, tempConfig);
-                } catch(e) {
-                    log_error(e);
-
-					loadPluginRoutes(broker, pluginID, {
-						"enabled": true,
-						"routes": {}
-					});
-                }
-            } else {
-                loadPluginRoutes(broker, pluginID, {
-                    "enabled": true,
-                    "routes": {}
-                });
-            }
+            activatePlugin(broker, plugins[i]);
         }
         console.log("\n\x1b[34m%s\x1b[0m", "All Plugins Loaded and Activated");
+    },
+
+    //Loads the plugin again from its folder without restarting the worker: its api.js, routes.json, logiks.json,
+    //menus and Express app. Meant for development, see docs/Readme_plugins.md. Also adds a new plugin
+    //folder and takes away a deleted one. New npm dependencies still need a restart.
+    //Reloads of one plugin run one after the other, a save and a request for a reload can come together
+    reloadPlugin: function(broker, pluginID) {
+        const run = (RELOADING[pluginID] || Promise.resolve()).catch(() => {}).then(() => reloadNow(broker, pluginID));
+        RELOADING[pluginID] = run;
+        return run;
+    },
+
+    //With PLUGINS_WATCH=true the worker reloads a plugin when its server files are saved. For development only
+    watchPlugins: function(broker) {
+        if(process.env.PLUGINS_WATCH !== "true") return null;
+
+        const SERVER_FILE = /^(api\.js$|api\/|routes\.json$|logiks\.json$|menus\/)/;
+        const timers = {};
+        try {
+            const watcher = fs.watch(path.join(LOGIKS_CONFIG.ROOT_PATH, "plugins"), { recursive: true }, (event, filename) => {
+                if(!filename) return;
+                const [pluginID, ...rest] = filename.split(path.sep);
+                const file = rest.join("/");
+                if(!file || pluginID.startsWith(".") || pluginID === "node_modules" || file.endsWith(".tmp")) return;
+
+                const express = PLUGIN_CONFIGS[pluginID]?.CONFIG?.express;
+                if(!SERVER_FILE.test(file) && !(express && file.endsWith(".js") && !file.startsWith(express.public || "public"))) return;
+
+                clearTimeout(timers[pluginID]);                                //an editor saves in several steps
+                timers[pluginID] = setTimeout(() => {
+                    module.exports.reloadPlugin(broker, pluginID).catch(e => log_error(`Reloading ${pluginID} failed`, e.message));
+                }, 400);
+            });
+            watcher.unref();
+            console.log("\x1b[33m%s\x1b[0m", "Plugins are reloaded when their server files change (PLUGINS_WATCH=true)");
+            return watcher;
+        } catch(e) {
+            console.error("PLUGINS_WATCH could not start:", e.message);
+            return null;
+        }
+    }
+}
+
+async function reloadNow(broker, pluginID) {
+    const pluginDir = path.join(LOGIKS_CONFIG.ROOT_PATH, "plugins", pluginID);
+    if(!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(pluginID)) throw new LogiksError("Not a plugin name", 400, "INVALID_PLUGIN_NAME");
+
+    //stop what the old code gave to the cluster
+    for(const name of new Set([pluginID, pluginID.toLowerCase()])) {
+        let service;
+        while((service = broker.getLocalService(name))) await broker.destroyService(service);
+    }
+    delete APPINDEX.CONTROLLERS[pluginID.toUpperCase()];
+    delete global[pluginID.toUpperCase()];
+    delete PLUGIN_CATALOG[pluginID];
+    delete PLUGIN_CONFIGS[pluginID];
+    delete PLUGIN_POLICIES[pluginID];
+
+    //so that require() reads the files again. The cache is keyed by real paths, the plugins folder may sit behind a symbolic link
+    const folders = [pluginDir];
+    try { folders.push(fs.realpathSync(pluginDir)); } catch(e) {}
+    for(const file of Object.keys(require.cache)) {
+        if(folders.some(folder => file.startsWith(folder + path.sep)) && !file.includes(`${path.sep}node_modules${path.sep}`)) delete require.cache[file];
+    }
+
+    if(!["z", "x", "y", "temp"].includes(pluginID.split("_")[0])) await loadPluginCatalog([{ name: pluginID }]);
+
+    const loaded = !!PLUGIN_CATALOG[pluginID];
+    if(loaded) activatePlugin(broker, pluginID);
+
+    if(global.TASKS) TASKS.syncConfig();                                  //its tasks in logiks.json may have changed
+    BOOSTRAP.reRegister().catch(() => {});                                //menus, policies, services go to the AppServer again
+
+    log_info(`Plugin ${pluginID} ${loaded ? "reloaded" : "unloaded (no usable logiks.json, or switched off)"}`);
+    return { plugin: pluginID, loaded };
+}
+
+//The api, routes and events of one plugin
+function activatePlugin(broker, pluginID) {
+    //To Activate below files + other services
+    console.log("\x1b[33m%s\x1b[0m", `Activating Plugin - ${pluginID}`);
+
+    //api
+    const apiFile = LOGIKS_CONFIG.ROOT_PATH+`/plugins/${pluginID}/api.js`;
+    if(fs.existsSync(apiFile)) {
+        try {
+            APPINDEX.CONTROLLERS[pluginID.toUpperCase()] = require(apiFile);
+            global[pluginID.toUpperCase()] = APPINDEX.CONTROLLERS[pluginID.toUpperCase()];
+        } catch(e) {
+            log_error(e);
+        }
+    }
+
+    //routes
+    const routeFile = LOGIKS_CONFIG.ROOT_PATH+`/plugins/${pluginID}/routes.json`;
+    if(fs.existsSync(routeFile)) {
+        try {
+            const tempConfig = JSON.parse(fs.readFileSync(routeFile, "utf8"));
+            loadPluginRoutes(broker, pluginID, tempConfig);
+        } catch(e) {
+            log_error(e);
+
+            loadPluginRoutes(broker, pluginID, {
+                "enabled": true,
+                "routes": {}
+            });
+        }
+    } else {
+        loadPluginRoutes(broker, pluginID, {
+            "enabled": true,
+            "routes": {}
+        });
     }
 }
 
@@ -331,7 +408,8 @@ function loadPluginRoutes(broker, pluginName, routeConfig) {
 			}).map(file => COMMONS.resolveWithin(pluginDir, ctx.params.folder, file));
 			// log_info("FILES", FILES);
 			
-			if(ctx.params?.params?.recache || ctx.params?.params?.recache==="true") {
+			const recache = ctx.params?.params?.recache === true || ctx.params?.params?.recache === "true";
+			if(recache) {
 				if(fs.existsSync(FILES[1])) FILES[0] = FILES[0]+"_1";
 				if(FILES[2] && fs.existsSync(FILES[3])) FILES[2] = FILES[2]+"_1";
 			}
@@ -346,12 +424,12 @@ function loadPluginRoutes(broker, pluginName, routeConfig) {
 					//the .js may be a copy made from a .jsx earlier, if the .jsx was edited since, make it again
 					if(ext=="js") {
 						const jsx = newerJsx(FILES[i]);
-						if(jsx) return await JITCOMPILER.compileJSX(jsx);
+						if(jsx) return await JITCOMPILER.compileJSX(jsx, { force: recache });
 					}
 
 					switch(ext) {
 						case "jsx":
-							const jsContent = await JITCOMPILER.compileJSX(FILES[i]);
+							const jsContent = await JITCOMPILER.compileJSX(FILES[i], { force: recache });
 
 							return jsContent;
 							break;

@@ -22,6 +22,7 @@ module.exports = {
     hooks: {
         before: {
             "*": function (ctx) { COMMONS.assertAppServer(ctx); },
+            reload: function () { assertEditable(); },
             copy: function () { assertEditable(); },
             move: function () { assertEditable(); },
             delete: function () { assertEditable(); },
@@ -62,6 +63,15 @@ module.exports = {
                 );
 
                 return { file: newest, tables };
+            }
+        },
+
+        reload: {
+            description: "Loads a plugin again without restarting the worker: api.js, routes.json, logiks.json, menus. For development",
+            params: { plugin: "string" },
+            async handler(ctx) {
+                //the folder may be gone or switched off (z_<name>), then the plugin is taken away
+                return await PLUGINS.reloadPlugin(this.broker, ctx.params.plugin);
             }
         },
 

@@ -244,3 +244,32 @@ test("an unreadable tasks file is kept aside, not overwritten", () => {
     assert.ok(fs.readdirSync(d).some(f => f.startsWith("child.json.corrupt-")));
     fs.rmSync(d, { recursive: true, force: true });
 });
+
+// ------------------------------------------------------------ the lock through the real redis client
+
+test("singleton with the real redis client: a key held by another worker skips the run, and it runs once the key is gone", async () => {
+    const startFakeRedis = require("./fixtures/fake_redis.js");
+    const Redis = require("ioredis");
+    const redis = await startFakeRedis();
+    process.env.TASKS_LOCK_REDIS = redis.url;
+    TASKS.useLockClient(undefined);                      //forget the fake client of the earlier test, look at the environment again
+
+    let calls = 0;
+    TASKS.register("real-lock", async () => { calls++; });
+
+    //another worker already holds the key of this task
+    const other = new Redis(redis.url, { maxRetriesPerRequest: 1 });
+    await other.set("logiks:tasks:default:t-real-lock:every", "other-worker", "PX", 1600, "NX");
+
+    TASKS.schedule({ name: "t-real-lock", handler: "real-lock", every: "1s", singleton: true });
+    await waitFor(() => TASKS.get("t-real-lock").history.some(h => h.status === "skipped" && /another worker/.test(h.error)), 3000);
+    assert.equal(calls, 0);
+
+    await waitFor(() => calls > 0, 4000);                    //the other key ran out, now this worker gets it
+    assert.ok(redis.keys().some(k => k.endsWith(":t-real-lock:every")));
+
+    TASKS.unschedule("t-real-lock");
+    other.disconnect();
+    TASKS.useLockClient(null);
+    redis.close();
+});

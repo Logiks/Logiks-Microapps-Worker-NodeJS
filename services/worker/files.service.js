@@ -157,6 +157,7 @@ function locate(params) {
 
     return {
         area,
+        owner,
         file,
         target,
         backups: path.join(LOGIKS_CONFIG.ROOT_PATH, "temp", "files", area, owner, file)
@@ -250,6 +251,8 @@ function changed(ctx, what, item, backup) {
         status: "success",
         file: item.file,
         backup,
-        restartRequired: item.area === "plugins" && NEEDS_RESTART.test(item.file)
+        restartRequired: item.area === "plugins" && NEEDS_RESTART.test(item.file),
+        //the same change can be applied without a restart: worker.plugins.reload (new npm dependencies still need one)
+        reloadable: item.area === "plugins" && NEEDS_RESTART.test(item.file) && !!item.owner
     };
 }

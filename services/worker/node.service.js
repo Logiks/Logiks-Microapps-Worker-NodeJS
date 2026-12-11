@@ -136,16 +136,16 @@ module.exports = {
         restart: {
             description: "Finishes running requests and restarts the worker",
             handler(ctx) {
-                //without PM2 nothing would start the worker again
-                if (!isPM2()) {
-                    throw new LogiksError("Restart needs the worker to run under PM2", 409, "RESTART_NOT_AVAILABLE");
+                //without PM2, Docker or Kubernetes nothing would start the worker again
+                if (!hasSupervisor()) {
+                    throw new LogiksError("Restart needs the worker to run under PM2, Docker or Kubernetes", 409, "RESTART_NOT_AVAILABLE");
                 }
 
                 if (!restarting) {
                     restarting = true;
                     console.log("WORKER_RESTART by", ctx.meta.user?.userId || "unknown");
 
-                    //same path as a normal stop: drain, finish requests, exit. PM2 then starts it again
+                    //same path as a normal stop: drain, finish requests, exit. PM2, Docker or Kubernetes then starts it again
                     setTimeout(() => process.kill(process.pid, "SIGTERM"), 500);
                 }
 
@@ -168,6 +168,11 @@ module.exports = {
 
 function isPM2() {
     return process.env.pm_id !== undefined;
+}
+
+//Docker (restart policy) and Kubernetes (the pod) start a container again when its process exits
+function hasSupervisor() {
+    return isPM2() || process.env.KUBERNETES_SERVICE_HOST !== undefined || require("fs").existsSync("/.dockerenv");
 }
 
 function toMB(bytes) {

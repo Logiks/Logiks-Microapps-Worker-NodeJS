@@ -223,8 +223,17 @@ const api = module.exports = {
 		};
 	},
 
+	//Read the tasks of logiks.json and of the plugins again, eg. after a plugin was reloaded
+	syncConfig: function() {
+		if(!READY) return;
+		syncConfig();
+		save();
+		arm();
+	},
+
 	//Use this redis client (anything with set(key, value, "PX", ms, "NX")) for singleton tasks instead of the default
 	useLockClient: function(client) {
+		if(LOCK && LOCK !== client && typeof LOCK.disconnect === "function") try { LOCK.disconnect(); } catch(_) {}      //the one we made ourselves
 		LOCK = client;
 	},
 

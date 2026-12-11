@@ -6,7 +6,8 @@
     "start": "clear;node index.js",
     "deploy": "npm install && pm2 reload ecosystem.config.js",
     "deploy_production": "npm install && pm2 reload ecosystem.config.js --env production",
-    "test": "node --test \"test/*.test.js\""
+    "test": "node --test \"test/*.test.js\"",
+    "new-plugin": "node scripts/new-plugin.js"
   },
   "author": "",
   "license": "ISC",

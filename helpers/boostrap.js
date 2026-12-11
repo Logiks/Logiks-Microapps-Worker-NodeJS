@@ -13,6 +13,9 @@ const HEARTBEAT_INTERVAL_MS = 10_000;
 //Time of the last heartbeat the AppServer answered
 let LAST_HEARTBEAT = 0;
 
+//Set once connected, registers this worker with the AppServer
+let REGISTER = null;
+
 //Error Controller
 class LogiksError extends MoleculerError {
   constructor(message = "Source Not Found", errCode = 404, errShortName = "INTERNAL_ONLY", errObj = {}) {
@@ -27,6 +30,11 @@ module.exports = {
 	initialize: async function() {
         console.log("\n\x1b[32m%s\x1b[0m","MicroApp Initialization Completed");
     },
+
+	//Send this worker's plugins, menus and policies to the AppServer again, eg. after a plugin was reloaded
+	reRegister: async function() {
+		if(REGISTER) await REGISTER();
+	},
 
 	lastHeartbeat: function() {
 		return LAST_HEARTBEAT;
@@ -68,7 +76,7 @@ module.exports = {
 				shutdownTimeout: 10_000
 			},
 
-			middlewares: [ACTIVITY.middleware]
+			middlewares: [ACTIVITY.middleware, EVENTTAP.middleware]
 		});
 		
 		// Load all local services
@@ -123,6 +131,8 @@ module.exports = {
 				}
 			}
 		}
+
+		REGISTER = registerWithMainBroker;
 
 		// -------------------------
 		// HEARTBEAT TO MAIN BROKER

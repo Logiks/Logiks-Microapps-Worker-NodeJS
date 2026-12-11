@@ -1,4 +1,4 @@
-# Developing plugins
+# Developing logiks plugins
 
 This guide takes you from nothing to a working plugin. Read sections 1 and 2, build the example, and you
 can start your own. The rest is reference to come back to.
@@ -10,7 +10,8 @@ report file is drawn, how a policy is checked) are not defined here, and the gui
 ## 1. What a plugin is
 
 A **plugin** (a *microapp*) is a folder in [plugins/](../plugins/). Drop it in, restart the worker, and it
-is live: its API, its screens and its menus show up in the AppServer. No change to the worker itself.
+is live: its API, its screens and its menus show up in the AppServer. No change to the worker itself. While you
+develop, the worker can even reload the plugin whenever you save (section 10).
 
 A plugin can have any of these parts, and only `logiks.json` is required:
 
@@ -54,6 +55,9 @@ so you see load errors in the console even while the AppServer is not up. The wo
 with the AppServer every 5 seconds.
 
 ### 2.2 Create the folder
+
+**Shortcut:** `npm run new-plugin -- notes` makes the folder with these three files and a test already in it (its
+example items are called "items" instead of "notes"). Read on to know what each file does, or run it and jump to 2.3.
 
 Make `plugins/notes/` with three files. The folder name is the plugin id. Use lowercase letters, digits and
 underscores, starting with a letter (more in section 11).
@@ -373,10 +377,13 @@ How files are returned:
 - A missing file gives an **empty answer**. Send `silent=false` to get a 404 `INVALID_SOURCE_FILE` instead.
 
 **JSX during development.** The saved `.js` is only a copy of the `.jsx`. A request for `x.js` is answered from the
-saved copy, unless the `.jsx` was changed after it was made: then it is compiled again and the copy replaced. A `.js` that
+saved copy, unless the `.jsx` was changed after it was made: then it is compiled again and the copy replaced. If the `.jsx`
+cannot be compiled, the request fails with **422 `JSX_COMPILE_FAILED`** and the reason (file, line, what is wrong) in the message.
+The last good `.js` stays on disk. A `.js` that
 has **no** `.jsx` beside it is your own hand written file and is never touched. Do not commit the generated `.js` files
 (and do not edit them, the next change to the `.jsx` overwrites them). `recache: true` inside the `params` of the request still
-forces a new compile.
+forces a new compile. A compiled component is also kept in the worker's memory until the `.jsx` changes, so repeated
+requests cost nothing.
 
 **Menus.** Each file in `menus/` is one menu entry (look at `plugins/docs/menus/docs.json`: `title`, `link`, `iconpath`, `privilege`,
 `weight`, ...). Menus are sent to the AppServer when the worker registers, as `<plugin>-<file>`, so a changed menu needs a restart.
@@ -440,6 +447,7 @@ working example in [examples/express_demo/](../examples/express_demo/). Limits: 
 | See what went wrong over time | `worker.events.list` |
 | Edit files without server access | `worker.files` (list, read, write, delete, revert), needs `ENABLE_FILE_EDIT=true`. Every change keeps a copy you can revert to |
 | Copy, rename, delete a plugin | `worker.plugins`, also needs `ENABLE_FILE_EDIT=true`. A deleted plugin is moved to `temp/plugins/` and can be restored |
+| Load changed server code without a restart | `worker.plugins.reload` with `{ plugin: "notes" }` (needs `ENABLE_FILE_EDIT=true`), or start the worker with `PLUGINS_WATCH=true` so that saving a file does it for you. See below |
 
 All of these are for the AppServer only, and take `{ nodeID }` to pick one worker.
 
@@ -448,9 +456,25 @@ All of these are for the AppServer only, and take `{ nodeID }` to pick one worke
 | You change | Takes effect |
 | --- | --- |
 | `forms/`, `pages/`, `reports/`, `dashboards/`, `components/`, `i18n/`, `www/` | At the next request. The files are read each time |
-| `api.js`, `api/`, `routes.json`, `logiks.json`, `menus/`, a new or renamed plugin, new `dependencies` | After the worker **restarts**. (A restart finishes running requests first.) |
+| `api.js`, `api/`, `routes.json`, `logiks.json`, `menus/`, a new, renamed or switched off plugin | After a **reload** of that plugin (below), or after the worker restarts |
+| New `dependencies` in `logiks.json` | After the worker **restarts**, as they are installed at startup |
 
-During development: stop the worker (Ctrl+C), start it again with `npm start`. On a server running under PM2 use
+**Reload instead of restart.** A reload takes the plugin's services away, reads its files again, starts them again and tells
+the AppServer (so menus, policies and services are new there too). The worker and the other plugins keep running.
+
+- By hand: `ctx.call("worker.plugins.reload", { plugin: "notes" }, { nodeID })`. It needs `ENABLE_FILE_EDIT=true`.
+  `worker.files.putFile` tells you when it is needed: its answer has `reloadable: true` for such a file.
+- Automatic: start the worker with `PLUGINS_WATCH=true` (not in production). Saving `api.js`, a file in `api/`, `routes.json`,
+  `logiks.json` or a file in `menus/` reloads the plugin half a second later, also a new plugin folder. For an Express
+  plugin a change in its `.js` files does too.
+- Reloads of one plugin never overlap, a save and a request for a reload can come together.
+- **It is for development.** What the old code started stays: a `setInterval` or an event listener made at the top of
+  `api.js` is made again by the new copy and the old one keeps running. Variables in the old code start empty again, and a
+  long job that is running keeps the old code until it ends. On a production worker, restart.
+
+A plugin that is not loaded (no valid `logiks.json`, or the folder is named `z_...`) is taken away by a reload.
+
+Without those, stop the worker (Ctrl+C) and start it again with `npm start`. On a server running under PM2 use
 `npm run deploy`, or `pm2 reload ecosystem.config.js`.
 
 ## 11. Rules and traps
@@ -462,11 +486,13 @@ Check this list before you hand a plugin over.
 - **The first part of the name** `z`, `x`, `y`, `temp` (before an underscore) means "off". `x_report` is not loaded, on purpose or by accident.
 - **Export only what the cluster may call.** Every exported function of `api.js` is callable by every other plugin on every worker.
 - **AppServer helpers (`_DB`, ...) are not there at load time.** Use them inside functions.
+- **Never `await`, `return` or `Promise.resolve` an AppServer helper object itself** (`_DB`), only call its functions. The object answers to any name, also to `then`, so JavaScript waits for it for ever.
 - **`_call` hides errors**: it returns `null` on failure. If you need to know why, use `ctx.call`.
 - **Shared `node_modules`.** Pin versions the same way the other plugins do, run `validatePlugin` to see conflicts.
 - **Do not leave `console.log(ctx)`** in production code, a context is large and holds the user's data.
 - **No secrets in plugin files** the front end can fetch (`forms`, `pages`, `www`, `logiks.json` keys via `config`). Keep secrets in the worker's `.env`.
 - **Generated `.js` next to `.jsx`**: do not commit them, and never edit them. They are made again from the `.jsx`.
+- **A reload does not stop old timers.** `setInterval`/`setTimeout` and event listeners made when `api.js` loads are made again, restart the worker to be sure.
 - **State in variables is per worker process**, lost on restart and not shared between workers. Use the database.
 
 ## 12. When something is wrong
@@ -477,9 +503,10 @@ Check this list before you hand a plugin over.
 | `... due to corrupt config` | `logiks.json` is not valid JSON. Validate it |
 | The plugin shows `api.js failed to load` in `listPlugins` | A syntax or `require` error in `api.js`. The error is in the worker log. Missing package: add it to `dependencies` and check `ENABLE_PLUGINS_INSTALL_DEPS=true` |
 | Route answers `Controller Method X.y not found` | The text in `data` does not match: wrong plugin id, wrong function name, or the function is not exported. The id before the dot is the upper case folder name |
-| 404 from the AppServer on a new route | The worker was not restarted, or the plugin is not loaded on that worker |
+| 404 from the AppServer on a new route | The plugin was not reloaded or the worker restarted, or the plugin is not loaded on that worker |
 | 422 before your function runs | The request failed the `params` check of the route |
 | Empty answer (or `INVALID_SOURCE_FILE` with `silent=false`) from `source` | `folder` or `file` is wrong, or the path is hidden or goes outside the plugin. Names are case sensitive |
+| `JSX_COMPILE_FAILED` (422) when a component is asked for | The `.jsx` has a syntax error, the message says where. The last good `.js` stays on disk, and the next request after you fix the file works again |
 | An edited component looks unchanged | Check that you saved the `.jsx` (not the generated `.js`) and that the system clock of the server is right, see section 7. `recache: true` forces a new compile |
 | `_call` gives `null` | The other service is not reachable (wrong name, plugin not loaded anywhere, 5 second timeout). See the worker log |
 | `_DB is not defined` | You used an AppServer helper before the worker registered, or the AppServer does not offer it |
@@ -495,4 +522,4 @@ Check this list before you hand a plugin over.
 5. Screens and menus copied from a working plugin and edited.
 6. Long work done as a long job, timed work as a task, both safe to repeat.
 7. `worker.dev.validatePlugin` shows no errors, `analyseQueries` shows nothing you did not intend.
-8. Restart the worker, call each route once through the AppServer.
+8. Restart the worker (not only a reload), call each route once through the AppServer.

@@ -6,6 +6,9 @@ PLUGIN_LOG_LEVEL=error
 ENABLE_DBMIGRATION=false
 ENABLE_PLUGINS_INSTALL_DEPS=true
 ENABLE_FILE_EDIT=false
+# When true, events fired on this worker are sent to the AppServer, which records them in log_sysevents
+ENABLE_EVENT_LOG=false
+EVENT_LOG_EXCLUDE=logs.*,system.request_completed
 
 # Optional, see docs/Readme_longjobs.md and docs/Readme_tasks.md
 # LONGJOBS_DIR=data/longjobs
@@ -18,3 +21,4 @@ ENABLE_FILE_EDIT=false
 # TASKS_LOCK_REDIS=redis://127.0.0.1:6379
 # EVENTLOG_DIR=data/events
 # EVENTLOG_MAX=1000
+# PLUGINS_WATCH=true      development only: reload a plugin when its server files are saved

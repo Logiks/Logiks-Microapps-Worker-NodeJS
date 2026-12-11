@@ -14,7 +14,7 @@ global.axios = require("axios");
 global.moment = require("moment");
 
 global.LOGIKS_CONFIG = JSON.parse(fs.readFileSync("./logiks.json", "utf8"));
-LOGIKS_CONFIG.ROOT_PATH = __dirname;
+LOGIKS_CONFIG.ROOT_PATH = process.env.WORKER_ROOT || __dirname;       //WORKER_ROOT is for tests: a folder holding its own plugins/ and data/
 
 //console.log(LOGIKS_CONFIG);
 
@@ -69,6 +69,7 @@ async function main() {
     await PLUGINS.loadPlugins(broker);
     await PLUGINS.checkDependencies(broker);
     await PLUGINS.activatePlugins(broker);
+    PLUGINS.watchPlugins(broker);       //only with PLUGINS_WATCH=true
 
     //after plugins, so their LONGJOBS.register() calls are in place for the jobs left from the last run
     LONGJOBS.resume();
@@ -79,7 +80,8 @@ async function main() {
         if(connected) {
             //Connected to appserver
             if(process.env.ENABLE_DBMIGRATION=="true") {
-                BASEAPP.runPluginMigration();
+                //a migration that cannot run (the AppServer has no DBMIGRATOR, a bad schema) must not take the worker down
+                Promise.resolve().then(() => BASEAPP.runPluginMigration()).catch(e => log_error("DB migration failed:", e.message));
             }
         } else {
             //Failed to connect to appserver

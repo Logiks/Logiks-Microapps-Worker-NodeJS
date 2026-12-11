@@ -60,6 +60,8 @@ cp env_sample .env
 | `LONGJOBS_STALL_MIN` | *(optional)* A running long job silent this long is reported by the health check. | `15` |
 | `TASKS_DIR` | *(optional)* Where the [scheduled tasks](docs/Readme_tasks.md) file is kept. | `data/tasks` |
 | `TASKS_LOCK_REDIS` | *(optional)* Redis address for `singleton` tasks. Defaults to the `TRANSPORTER` when that is Redis. | |
+| `PLUGINS_WATCH` | *(optional)* When `true`, saving a plugin's server files (`api.js`, `routes.json`, `logiks.json`, `menus/`) reloads that plugin without a restart. For development, not for production. | `false` |
+| `WORKER_ROOT` | *(optional, for tests)* A folder holding its own `plugins/` and `data/`, used instead of this repository's. | this folder |
 | `NAMESPACE` | *(optional)* Plugin namespace. Defaults to `default`. | `default` |
 | `WORKER_COLOR` | *(optional)* Blue/green deployment color. Defaults to `blue`. | `blue` |
 
@@ -71,7 +73,7 @@ Development:
 npm start
 ```
 
-Tests (Node's built-in runner, no extra packages):
+Tests (Node's built-in runner, no extra packages). They include a run of the whole worker next to a stand-in AppServer on one in-process transporter ([test/cluster.test.js](test/cluster.test.js)), and the lock of singleton tasks against a small fake Redis server with the real `ioredis` client:
 
 ```bash
 npm test
@@ -96,6 +98,7 @@ npm run deploy_production   # same, with --env production
 ├── controllers/          # Controllers auto-loaded and initialized at boot
 ├── services/             # Local Moleculer services (*.service.js), including the worker.* control services (node, files, plugins, dev, jobs, tasks)
 ├── docs/                 # Guides: plugins, Express bridge, long jobs, scheduled tasks
+├── scripts/              # new-plugin.js: makes a starter plugin
 ├── test/                 # npm test
 ├── data/                 # Runtime data (long jobs, scheduled tasks), not in git
 ├── plugins/              # Hot-loaded microapps (each with its own logiks.json)
@@ -125,7 +128,7 @@ Settings: `EVENTLOG_DIR` (default `data/events`), `EVENTLOG_MAX` (default `1000`
 
 ## Plugins
 
-> **Building a plugin? Start with [docs/Readme_plugins.md](docs/Readme_plugins.md)**, a complete guide with a working example.
+> **Building a plugin? Start with [docs/Readme_plugins.md](docs/Readme_plugins.md)**, a complete guide with a working example. `npm run new-plugin -- <name>` makes a working starter plugin.
 
 Each subfolder of [plugins/](plugins/) is a microapp. A plugin is recognised only if it contains a `logiks.json` config file. Folders prefixed with `z_`, `x_`, `temp_` (and `node_modules`) are skipped.
 
