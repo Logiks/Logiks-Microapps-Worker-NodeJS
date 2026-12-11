@@ -1,10 +1,12 @@
 //Scheduled tasks: run something at a time, on an interval or on a cron schedule. They are saved to disk,
 //so the schedule survives restarts, and a failing run is retried and recorded.
+//Guide: docs/Readme_tasks.md
 //
-//Three ways to say when (local time of the worker):
+//Three ways to say when:
 //  { cron: "*/15 * * * *" }     5 fields: minute hour day-of-month month day-of-week (lists, ranges, steps)
 //  { every: "30m" }             also "45s", "2h", "1d" or milliseconds
 //  { at: "2026-12-31T23:00:00Z" }   once
+//Cron runs in the local time of the worker, or in the time zone given as tz: "Asia/Kolkata".
 //
 //  1. Register the code, once at startup (plugin/controller):
 //
@@ -14,40 +16,50 @@
 //
 //  2. Schedule it, from code:
 //
-//     TASKS.schedule({ name: "daily-report-sales", handler: "reports.daily", cron: "0 6 * * *", params: { team: "sales" } });
+//     TASKS.schedule({ name: "daily-report-sales", handler: "reports.daily", cron: "0 6 * * *", tz: "Asia/Kolkata", params: { team: "sales" } });
 //
-//     or without code, in logiks.json (kept in step with the file on every start, removing an entry removes the task):
+//     or without code, in the "tasks" list of logiks.json of the worker or of a plugin (kept in step with the
+//     file on every start, removing an entry removes the task. Plugin tasks are named <plugin>:<name>):
 //
 //     "tasks": [ { "name": "daily-report-sales", "handler": "reports.daily", "cron": "0 6 * * *", "params": {"team": "sales"} } ]
 //
-//  3. Control:  TASKS.list()  TASKS.get(name)  TASKS.runNow(name)  TASKS.enable(name)  TASKS.disable(name)  TASKS.unschedule(name)
+//  3. Control:  list() get(name) runNow(name) enable(name) disable(name) unschedule(name) health() handlers()
 //
-//Task fields (besides name, handler, params and when):
+//  4. Get told:  TASKS.events.on("failed" | "paused", (info) => ...)
+//
+//Task fields (besides name, handler, params and when). Handler options given to register() are the defaults:
 //  longjob     a LONGJOBS type to start instead of running a handler. The task name is the job key, so a new
 //              run is skipped while the last job is still going. Use it when the work takes long.
 //  maxAttempts tries per run, with a growing wait between them (default 3)
-//  timeoutMs   a run taking longer fails and is retried (default 5 minutes, 0 = none)
+//  timeoutMs   a run taking longer fails and is retried, its ctx.signal is aborted (default 5 minutes, 0 = none)
 //  catchup     what to do with runs missed while the worker was down or crashed in the middle of one:
 //              "once" (default) runs it one time now, "skip" waits for the next planned time
 //  pauseAfter  disable the task after this many failed runs in a row (default 0 = never)
+//  singleton   true: with several workers holding the same task, only one of them runs each time. Needs
+//              Redis, see TASKS_LOCK_REDIS in the guide
 //  enabled     false keeps it saved but not running
+//  remote      register() only. true lets the AppServer schedule this handler through worker.tasks.schedule
 //
 //A run that is still going when the next one is due is skipped, never run twice at the same time.
 //A handler can run again after a crash, so it should be safe to repeat. Throw an error with
 //err.retryable = false to fail the run without retrying.
 //
-//Stored in one file per worker, <TASKS_DIR or root/data/tasks>/<NODE_ID>.json. Every worker runs
-//the tasks it holds, so a task listed in logiks.json runs once on each worker that has that file.
+//Stored in one file per worker, <TASKS_DIR or root/data/tasks>/<NODE_ID>.json.
 
 const fs = require("fs");
 const path = require("path");
+const EventEmitter = require("events");
+
+const num = (v, d) => { const n = parseFloat(v); return isNaN(n) ? d : n; };
 
 const TICK_MAX_MS = 30_000;          //the timer re-checks at least this often, which also covers clock changes
-const BACKOFF_BASE_MS = 2000;
+const BACKOFF_BASE_MS = num(process.env.TASKS_BACKOFF_MS, 2000);
 const BACKOFF_MAX_MS = 60_000;
 const DEFAULT_TIMEOUT_MS = 5 * 60_000;
 const KEEP_DONE_DAYS = 7;            //finished one-time tasks are removed after this
 const MAX_HISTORY = 20;
+const LATE_MS = Math.max(60_000, 2 * TICK_MAX_MS);       //an enabled task this much past its time is reported by health()
+const LOCK_TIMEOUT_MS = 3000;
 
 const HANDLERS = new Map();          //name -> {fn, opts}
 const TASKS = new Map();             //name -> task
@@ -55,8 +67,14 @@ const RUNNING = new Map();           //name -> AbortController
 let READY = false;
 let STOPPING = false;
 let TIMER = null;
+let LOCK;                            //redis client for singleton tasks. undefined: not looked at yet, null: none
+
+const events = new EventEmitter();
+events.on("error", () => {});
 
 const api = module.exports = {
+
+	events,
 
 	initialize: function() {
 		api.resume();
@@ -72,7 +90,11 @@ const api = module.exports = {
 			const saved = JSON.parse(fs.readFileSync(file(), "utf8"));
 			for(const t of saved.tasks || []) TASKS.set(t.name, t);
 		} catch(e) {
-			if(e.code !== "ENOENT") console.error("TASKS: could not read saved tasks, starting empty:", e.message);
+			if(e.code !== "ENOENT") {              //keep the unreadable file, the next save would overwrite it
+				const bad = `${file()}.corrupt-${Date.now()}`;
+				try { fs.renameSync(file(), bad); } catch(_) {}
+				console.error(`TASKS: could not read saved tasks (${e.message}), starting empty. Old file kept as ${bad}`);
+			}
 		}
 
 		syncConfig();
@@ -108,14 +130,28 @@ const api = module.exports = {
 		if(READY) arm();                   //a task waiting for this handler can run now
 	},
 
-	//Adds or updates a task by name. Updating keeps its history, and its next run unless the time was changed
-	schedule: function(def) {
+	//The registered handlers, remote=true ones may be scheduled by the AppServer
+	handlers: function() {
+		return Array.from(HANDLERS, ([name, { opts }]) => ({ name, remote: !!opts.remote }));
+	},
+
+	//Adds or updates a task by name. Updating keeps its history, and its next run unless the time was changed.
+	//source is who owns it: "code" (default), "remote" (scheduled by the AppServer)
+	schedule: function(def, source = "code") {
 		if(!READY) api.resume();
-		const task = build(def, "code");
-		TASKS.set(task.name, task);
+		const task = build(def, source);
+		const old = TASKS.get(task.name);
+
+		if(old && RUNNING.has(old.name)) {
+			//a run is going on with the old object, change it in place so its result is not lost
+			const keep = ["running", "runs", "consecutiveFailures", "lastRun", "history", "createdAt", "finishedAt"];
+			for(const k of Object.keys(task)) if(!keep.includes(k)) old[k] = task[k];
+		} else {
+			TASKS.set(task.name, task);
+		}
 		save();
 		arm();
-		return view(task);
+		return view(TASKS.get(task.name));
 	},
 
 	unschedule: function(name) {
@@ -129,6 +165,7 @@ const api = module.exports = {
 	enable: function(name) {
 		const t = need(name);
 		t.enabled = true;
+		t.pausedBy = null;
 		t.consecutiveFailures = 0;
 		if(!t.nextRun && !t.finishedAt) t.nextRun = computeNext(t, Date.now());
 		save();
@@ -160,9 +197,35 @@ const api = module.exports = {
 		return Array.from(TASKS.values()).sort((a, b) => a.name.localeCompare(b.name)).map(t => view(t));
 	},
 
-	//Next run of a when-definition, for checking a cron before saving it
+	//Next run of a when-definition ({cron, tz}), for checking a cron before saving it
 	nextRun: function(when, from = Date.now()) {
 		return computeNext({ schedule: parseWhen(when) }, from);
+	},
+
+	//For the worker health check. Not ok when a task is failing, paused itself, is late, or has no handler
+	health: function() {
+		const now = Date.now();
+		const failing = [], paused = [], late = [], missing = [];
+
+		for(const t of TASKS.values()) {
+			if(!t.enabled) {
+				if(t.pausedBy === "failures") paused.push({ name: t.name, failures: t.consecutiveFailures, error: t.lastRun && t.lastRun.error });
+				continue;
+			}
+			if(t.lastRun && t.lastRun.status === "failed") failing.push({ name: t.name, since: t.lastRun.at, failures: t.consecutiveFailures, error: t.lastRun.error });
+			if(!canRun(t)) missing.push({ name: t.name, handler: t.handler });
+			else if(t.nextRun && t.nextRun < now - LATE_MS && !RUNNING.has(t.name)) late.push({ name: t.name, lateMs: now - t.nextRun });
+		}
+		return {
+			ok: !failing.length && !paused.length && !late.length && !missing.length,
+			total: TASKS.size, running: RUNNING.size,
+			failing, paused, late, missingHandlers: missing
+		};
+	},
+
+	//Use this redis client (anything with set(key, value, "PX", ms, "NX")) for singleton tasks instead of the default
+	useLockClient: function(client) {
+		LOCK = client;
 	},
 
 	shutdown: function() {
@@ -170,6 +233,7 @@ const api = module.exports = {
 		STOPPING = true;
 		clearTimeout(TIMER);
 		for(const abort of RUNNING.values()) abort.abort();     //their running mark stays on disk, the next start sees it as interrupted
+		if(LOCK && typeof LOCK.disconnect === "function") try { LOCK.disconnect(); } catch(_) {}
 	}
 };
 
@@ -182,6 +246,8 @@ function build(def, source) {
 	const schedule = parseWhen(def);
 	const old = TASKS.get(def.name);
 	const sameTime = old && JSON.stringify(old.schedule) === JSON.stringify(schedule);
+	const h = (HANDLERS.get(def.handler) || {}).opts || {};       //what register() gave as defaults
+	const pick = (k, d) => def[k] ?? h[k] ?? d;
 
 	const task = {
 		name: String(def.name),
@@ -191,13 +257,15 @@ function build(def, source) {
 		params: def.params || {},
 		schedule,
 		enabled: def.enabled !== false,
-		maxAttempts: def.maxAttempts || 3,
-		timeoutMs: def.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-		catchup: def.catchup === "skip" ? "skip" : "once",
-		pauseAfter: def.pauseAfter || 0,
+		singleton: !!def.singleton,
+		maxAttempts: pick("maxAttempts", 3),
+		timeoutMs: pick("timeoutMs", DEFAULT_TIMEOUT_MS),
+		catchup: pick("catchup", "once") === "skip" ? "skip" : "once",
+		pauseAfter: pick("pauseAfter", 0),
 
 		nextRun: null,
 		running: null,
+		pausedBy: null,                //set when it paused itself from failures, not kept over a re-schedule or restart
 		runs: old ? old.runs : 0,
 		consecutiveFailures: old ? old.consecutiveFailures : 0,
 		lastRun: old ? old.lastRun : null,
@@ -211,22 +279,36 @@ function build(def, source) {
 	return task;
 }
 
-//Tasks from logiks.json follow that file: added, changed and removed entries are applied at every start
+//Tasks from logiks.json (the worker's and the plugins') follow those files: added, changed and removed entries are applied at every start
 function syncConfig() {
-	const wanted = Array.isArray(LOGIKS_CONFIG.tasks) ? LOGIKS_CONFIG.tasks : [];
-	const names = new Set();
+	const wanted = [];
+	for(const def of Array.isArray(LOGIKS_CONFIG.tasks) ? LOGIKS_CONFIG.tasks : []) wanted.push({ def, source: "config" });
 
-	for(const def of wanted) {
+	try {
+		if(global.PLUGINS && typeof PLUGINS.listPluginFolders === "function") {
+			for(const plugin of PLUGINS.listPluginFolders()) {
+				const config = PLUGINS.getConfig(plugin);
+				for(const def of config && Array.isArray(config.tasks) ? config.tasks : []) {
+					if(def && def.name) wanted.push({ def: { ...def, name: `${plugin}:${def.name}` }, source: `plugin:${plugin}` });
+				}
+			}
+		}
+	} catch(e) {
+		console.error("TASKS: could not read the plugin tasks:", e.message);
+	}
+
+	const names = new Set();
+	for(const { def, source } of wanted) {
 		try {
-			const task = build(def, "config");
+			const task = build(def, source);
 			names.add(task.name);
 			TASKS.set(task.name, task);
 		} catch(e) {
-			console.error("TASKS: skipped bad entry in logiks.json:", e.message);
+			console.error(`TASKS: skipped bad task entry (${source}):`, e.message);
 		}
 	}
 	for(const t of Array.from(TASKS.values())) {
-		if(t.source === "config" && !names.has(t.name)) TASKS.delete(t.name);
+		if((t.source === "config" || t.source.startsWith("plugin:")) && !names.has(t.name)) TASKS.delete(t.name);
 	}
 }
 
@@ -234,7 +316,14 @@ function parseWhen(def) {
 	const given = ["cron", "every", "at"].filter(k => def[k] !== undefined && def[k] !== null);
 	if(given.length !== 1) throw new Error("Give exactly one of cron, every or at");
 
-	if(def.cron !== undefined) return { cron: parseCron(def.cron).source };
+	if(def.cron !== undefined) {
+		const tz = def.tz || undefined;
+		if(tz) {
+			try { new Intl.DateTimeFormat("en-US", { timeZone: tz }); }
+			catch(e) { throw new Error(`Unknown time zone: ${tz}`); }
+		}
+		return { cron: parseCron(def.cron).source, tz };
+	}
 	if(def.every !== undefined) {
 		const ms = parseDuration(def.every);
 		if(!(ms >= 1000)) throw new Error(`'every' must be at least 1 second: ${def.every}`);
@@ -291,25 +380,58 @@ function parseCron(expr) {
 	return result;
 }
 
-//First matching minute after `from`. Jumps over whole months/days/hours that cannot match
-function nextCron(expr, from) {
-	const c = parseCron(expr);
-	const d = new Date(from);
-	d.setSeconds(0, 0);
-	d.setMinutes(d.getMinutes() + 1);
+// Wall clock of a time zone <-> epoch. Done with Intl so any zone works, with its daylight saving.
+const DTF_CACHE = new Map();
 
-	const limit = from + 5 * 366 * 86400_000;           //eg. "0 0 30 2 *" never happens
-	while(d.getTime() < limit) {
-		if(!c.month.has(d.getMonth() + 1)) { d.setMonth(d.getMonth() + 1, 1); d.setHours(0, 0, 0, 0); continue; }
+function wallOf(ms, tz) {
+	let f = DTF_CACHE.get(tz || "");
+	if(!f) {
+		f = new Intl.DateTimeFormat("en-US", {
+			timeZone: tz, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric"
+		});
+		DTF_CACHE.set(tz || "", f);
+	}
+	const p = {};
+	for(const x of f.formatToParts(ms)) p[x.type] = +x.value;
+	return Date.UTC(p.year, p.month - 1, p.day, p.hour % 24, p.minute);       //the wall clock, written as if it were UTC
+}
+
+function offsetAt(ms, tz) {
+	return wallOf(ms, tz) - Math.floor(ms / 60_000) * 60_000;
+}
+
+//The instant at which the zone's clock shows `naive` (a wall time written as UTC).
+//A time that does not exist (clock moved forward over it) gives the instant just after the gap
+function wallToEpoch(naive, tz) {
+	const t1 = naive - offsetAt(naive, tz);
+	const t2 = naive - offsetAt(t1, tz);
+	for(const t of [t2, t1]) if(wallOf(t, tz) === naive) return t;
+	return Math.max(t1, t2);
+}
+
+//First matching minute after `from`. Walks the wall clock and jumps over whole months/days/hours that cannot match
+function nextCron(expr, from, tz) {
+	const c = parseCron(expr);
+	let n = wallOf(from, tz) + 60_000;
+	const limit = n + 5 * 366 * 86400_000;           //eg. "0 0 30 2 *" never happens
+
+	while(n < limit) {
+		const d = new Date(n);
+		const y = d.getUTCFullYear(), mo = d.getUTCMonth(), day = d.getUTCDate(), h = d.getUTCHours(), mi = d.getUTCMinutes();
+
+		if(!c.month.has(mo + 1)) { n = Date.UTC(y, mo + 1, 1); continue; }
 
 		//with both day fields restricted a day matches when either does, like standard cron
-		const domOk = c.dom.has(d.getDate()), dowOk = c.dow.has(d.getDay());
+		const domOk = c.dom.has(day), dowOk = c.dow.has(d.getUTCDay());
 		const dayOk = (!c.domAny && !c.dowAny) ? (domOk || dowOk) : (domOk && dowOk);
-		if(!dayOk) { d.setDate(d.getDate() + 1); d.setHours(0, 0, 0, 0); continue; }
+		if(!dayOk) { n = Date.UTC(y, mo, day + 1); continue; }
 
-		if(!c.hour.has(d.getHours())) { d.setHours(d.getHours() + 1, 0, 0, 0); continue; }
-		if(!c.minute.has(d.getMinutes())) { d.setMinutes(d.getMinutes() + 1, 0, 0); continue; }
-		return d.getTime();
+		if(!c.hour.has(h)) { n = Date.UTC(y, mo, day, h + 1); continue; }
+		if(!c.minute.has(mi)) { n += 60_000; continue; }
+
+		const at = wallToEpoch(n, tz);
+		if(at > from) return at;
+		n += 60_000;                                  //the repeated hour when the clock moves back
 	}
 	return null;
 }
@@ -318,7 +440,7 @@ function computeNext(task, from) {
 	const s = task.schedule;
 	if(s.at) return task.finishedAt ? null : s.at;
 	if(s.every) return from + s.every;
-	return nextCron(s.cron, from);
+	return nextCron(s.cron, from, s.tz);
 }
 
 // ---------------------------------------------------------------- clock
@@ -366,39 +488,55 @@ async function execute(task, trigger) {
 	const abort = new AbortController();
 	RUNNING.set(task.name, abort);
 
-	//move the schedule on before the run, so a crash cannot make it repeat on every restart
-	if(trigger === "schedule") task.nextRun = task.schedule.at ? null : computeNext(task, startedAt);
-	task.running = { startedAt, trigger, attempt: 0 };
-	save();
-
-	let status = "ok", error = null;
 	try {
-		await withRetries(task, abort, scheduledFor);
-	} catch(err) {
-		if(STOPPING) return;                          //worker is stopping, the mark on disk tells the next start
-		if(abort.signal.aborted && !TASKS.has(task.name)) return;       //removed while running
-		status = "failed";
-		error = err && err.message || String(err);
+		//move the schedule on before the run, so a crash cannot make it repeat on every restart
+		if(trigger === "schedule") task.nextRun = task.schedule.at ? null : computeNext(task, startedAt);
+
+		if(trigger === "schedule" && task.singleton && !(await claim(task, scheduledFor))) {
+			addHistory(task, { at: scheduledFor, trigger, status: "skipped", ms: 0, attempts: 0, error: "Run by another worker" });
+			if(task.schedule.at) task.finishedAt = Date.now();
+			save();
+			return;
+		}
+
+		task.running = { startedAt, trigger, attempt: 0 };
+		save();
+
+		let status = "ok", error = null;
+		try {
+			await withRetries(task, abort, scheduledFor);
+		} catch(err) {
+			if(STOPPING) return;                          //worker is stopping, the mark on disk tells the next start
+			if(abort.signal.aborted && TASKS.get(task.name) !== task) return;       //removed while running
+			status = "failed";
+			error = err && err.message || String(err);
+		}
+
+		const attempts = task.running ? task.running.attempt : 0;
+		task.running = null;
+		task.runs++;
+		task.lastRun = { at: startedAt, status, ms: Date.now() - startedAt, attempts, error };
+		addHistory(task, { at: startedAt, trigger, status, ms: task.lastRun.ms, attempts, error });
+
+		task.consecutiveFailures = status === "ok" ? 0 : task.consecutiveFailures + 1;
+		if(status === "failed") {
+			console.error(`TASKS: '${task.name}' failed after ${attempts} attempt(s): ${error}`);
+			notify("failed", { task: task.name, error, attempts, failures: task.consecutiveFailures });
+		}
+		if(task.pauseAfter && task.consecutiveFailures >= task.pauseAfter && task.enabled) {
+			task.enabled = false;
+			task.pausedBy = "failures";
+			console.error(`TASKS: '${task.name}' paused after ${task.consecutiveFailures} failed runs in a row`);
+			notify("paused", { task: task.name, error, failures: task.consecutiveFailures });
+		}
+		if(task.schedule.at && trigger === "schedule") task.finishedAt = Date.now();
+		if(!task.nextRun && !task.schedule.at) task.nextRun = computeNext(task, Date.now());
+
+		save();
+	} finally {
+		if(RUNNING.get(task.name) === abort) RUNNING.delete(task.name);
+		arm();
 	}
-
-	const attempts = task.running ? task.running.attempt : 0;
-	task.running = null;
-	RUNNING.delete(task.name);
-	task.runs++;
-	task.lastRun = { at: startedAt, status, ms: Date.now() - startedAt, attempts, error };
-	addHistory(task, { at: startedAt, trigger, status, ms: task.lastRun.ms, attempts, error });
-
-	task.consecutiveFailures = status === "ok" ? 0 : task.consecutiveFailures + 1;
-	if(status === "failed") console.error(`TASKS: '${task.name}' failed after ${attempts} attempt(s): ${error}`);
-	if(task.pauseAfter && task.consecutiveFailures >= task.pauseAfter) {
-		task.enabled = false;
-		console.error(`TASKS: '${task.name}' paused after ${task.consecutiveFailures} failed runs in a row`);
-	}
-	if(task.schedule.at && trigger === "schedule") task.finishedAt = Date.now();
-	if(!task.nextRun && !task.schedule.at) task.nextRun = computeNext(task, Date.now());
-
-	save();
-	arm();
 }
 
 async function withRetries(task, abort, scheduledFor) {
@@ -410,6 +548,7 @@ async function withRetries(task, abort, scheduledFor) {
 			const retry = attempt < task.maxAttempts && !(err && err.retryable === false) && !abort.signal.aborted && !STOPPING;
 			if(!retry) throw err;
 			await sleep(Math.min(BACKOFF_BASE_MS * 2 ** (attempt - 1), BACKOFF_MAX_MS), abort.signal);
+			if(abort.signal.aborted || STOPPING) throw err;       //stopped or removed while waiting
 		}
 	}
 }
@@ -422,23 +561,35 @@ function runOnce(task, abort, scheduledFor, attempt) {
 	const { fn } = HANDLERS.get(task.handler) || {};
 	if(!fn) throw Object.assign(new Error(`No handler registered for '${task.handler}'`), { retryable: false });
 
+	//every attempt has its own signal, so a timed out attempt is told to stop before the next one starts
+	const attemptAbort = new AbortController();
+	const link = () => attemptAbort.abort();
+	abort.signal.addEventListener("abort", link, { once: true });
+
 	const ctx = {
 		name: task.name,
 		params: task.params,
 		attempt,
 		scheduledFor,
-		signal: abort.signal,
+		signal: attemptAbort.signal,
 		log: msg => console.log(`TASKS[${task.name}]`, msg)
 	};
 
 	const work = Promise.resolve().then(() => fn(ctx));
-	if(!task.timeoutMs) return work;
-
 	let timer;
-	const timeout = new Promise((_, reject) => {
-		timer = setTimeout(() => reject(new Error(`Timed out after ${task.timeoutMs}ms`)), task.timeoutMs);
+	const racers = [work];
+	if(task.timeoutMs) {
+		racers.push(new Promise((_, reject) => {
+			timer = setTimeout(() => {
+				attemptAbort.abort();
+				reject(new Error(`Timed out after ${task.timeoutMs}ms`));
+			}, task.timeoutMs);
+		}));
+	}
+	return Promise.race(racers).finally(() => {
+		clearTimeout(timer);
+		abort.signal.removeEventListener("abort", link);
 	});
-	return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
 }
 
 function sleep(ms, signal) {
@@ -446,6 +597,57 @@ function sleep(ms, signal) {
 		const t = setTimeout(resolve, ms);
 		signal.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
 	});
+}
+
+function notify(name, info) {
+	try { events.emit(name, info); } catch(e) { console.error("TASKS: event listener failed:", e.message); }
+}
+
+// ---------------------------------------------------------------- one worker only (singleton tasks)
+
+function lockClient() {
+	if(LOCK !== undefined) return LOCK;
+
+	const url = process.env.TASKS_LOCK_REDIS || (/^rediss?:\/\//.test(process.env.TRANSPORTER || "") ? process.env.TRANSPORTER : null);
+	if(!url) {
+		LOCK = null;
+		console.error("TASKS: singleton tasks need Redis (set TASKS_LOCK_REDIS or use a redis TRANSPORTER). Running them on every worker");
+		return LOCK;
+	}
+	try {
+		const Redis = require("ioredis");
+		LOCK = new Redis(url, { maxRetriesPerRequest: 1 });
+		LOCK.on("error", () => {});
+	} catch(e) {
+		LOCK = null;
+		console.error("TASKS: could not connect to Redis for singleton tasks:", e.message);
+	}
+	return LOCK;
+}
+
+//Every worker that finds the task due tries to write the same key, the one that gets it runs it.
+//A cron run is one key per planned time. An interval or one-time task has one key that lasts most of the interval,
+//as the workers do not tick at the same moment. If Redis cannot be reached the task runs anyway, a missed run is worse than a double one.
+async function claim(task, scheduledFor) {
+	const client = lockClient();
+	if(!client) return true;
+
+	const s = task.schedule;
+	const base = `logiks:tasks:${process.env.NAMESPACE || "default"}:${task.name}`;
+	const [key, ttl] = s.cron ? [`${base}:${scheduledFor}`, 86400_000]
+		: s.every ? [`${base}:every`, Math.max(1000, Math.floor(s.every * 0.8))]
+		: [`${base}:at`, 7 * 86400_000];
+
+	try {
+		const got = await Promise.race([
+			client.set(key, process.env.NODE_ID || "default", "PX", ttl, "NX"),
+			new Promise((_, reject) => setTimeout(() => reject(new Error("lock timed out")), LOCK_TIMEOUT_MS).unref())
+		]);
+		return got === "OK";
+	} catch(e) {
+		console.error(`TASKS: could not check the lock of '${task.name}', running it:`, e.message);
+		return true;
+	}
 }
 
 // ---------------------------------------------------------------- storage

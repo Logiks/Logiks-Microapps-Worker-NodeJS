@@ -6,7 +6,7 @@
     "start": "clear;node index.js",
     "deploy": "npm install && pm2 reload ecosystem.config.js",
     "deploy_production": "npm install && pm2 reload ecosystem.config.js --env production",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test \"test/*.test.js\""
   },
   "author": "",
   "license": "ISC",

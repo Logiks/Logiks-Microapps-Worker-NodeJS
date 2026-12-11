@@ -55,7 +55,11 @@ cp env_sample .env
 | `LONGJOBS_DIR` | *(optional)* Where [long job](docs/Readme_longjobs.md) files are kept. | `data/longjobs` |
 | `LONGJOBS_CONCURRENCY` | *(optional)* Long jobs running at the same time on this worker. | `2` |
 | `LONGJOBS_KEEP_DAYS` | *(optional)* Finished long jobs are deleted after this many days. | `7` |
+| `LONGJOBS_TIMEOUT_MIN` | *(optional)* Default time limit of one long job attempt, in minutes. | none |
+| `LONGJOBS_HEALTH_WINDOW_MIN` | *(optional)* How long a failed long job keeps the health check degraded. | `60` |
+| `LONGJOBS_STALL_MIN` | *(optional)* A running long job silent this long is reported by the health check. | `15` |
 | `TASKS_DIR` | *(optional)* Where the [scheduled tasks](docs/Readme_tasks.md) file is kept. | `data/tasks` |
+| `TASKS_LOCK_REDIS` | *(optional)* Redis address for `singleton` tasks. Defaults to the `TRANSPORTER` when that is Redis. | |
 | `NAMESPACE` | *(optional)* Plugin namespace. Defaults to `default`. | `default` |
 | `WORKER_COLOR` | *(optional)* Blue/green deployment color. Defaults to `blue`. | `blue` |
 
@@ -65,6 +69,12 @@ Development:
 
 ```bash
 npm start
+```
+
+Tests (Node's built-in runner, no extra packages):
+
+```bash
+npm test
 ```
 
 Production (via PM2 — see [ecosystem.config.js](ecosystem.config.js)):
@@ -86,6 +96,7 @@ npm run deploy_production   # same, with --env production
 ├── controllers/          # Controllers auto-loaded and initialized at boot
 ├── services/             # Local Moleculer services (*.service.js), including the worker.* control services
 ├── docs/                 # Guides: Express bridge, long jobs, scheduled tasks
+├── test/                 # npm test
 ├── data/                 # Runtime data (long jobs, scheduled tasks), not in git
 ├── plugins/              # Hot-loaded microapps (each with its own logiks.json)
 └── www/                  # Static assets
@@ -93,8 +104,24 @@ npm run deploy_production   # same, with --env production
 
 ## Long jobs and scheduled tasks
 
-- **[Long jobs](docs/Readme_longjobs.md)** (`LONGJOBS`) — long loops such as processing 100000 records. Saved to disk, continue from the last checkpoint after a restart, retried on errors. Monitored through `worker.jobs`.
-- **[Scheduled tasks](docs/Readme_tasks.md)** (`TASKS`) — run at a time, on an interval or by cron, planned in `logiks.json` or from code. Survive restarts, retried on errors. Monitored through `worker.tasks`.
+- **[Long jobs](docs/Readme_longjobs.md)** (`LONGJOBS`) — long loops such as processing 100000 records. Saved to disk, continue from the last checkpoint after a restart, retried on errors, with time limits, pause and priorities. Monitored and controlled through `worker.jobs`.
+- **[Scheduled tasks](docs/Readme_tasks.md)** (`TASKS`) — run at a time, on an interval or by cron (with time zones), planned in the `logiks.json` of the worker or a plugin, or from code. Survive restarts, retried on errors, optionally run on one worker only. Monitored and controlled through `worker.tasks`.
+
+Both are part of `worker.node.healthCheck`, and broadcast `worker.jobs.failed`, `worker.tasks.failed` and similar events to the cluster so the AppServer can alert on them.
+
+## Events of the worker
+
+`worker.events.list` (AppServer only, call with `{ nodeID }` for one worker) gives what happened on this worker, newest first. It is saved, so it survives restarts, and keeps the last 1000.
+
+| Type | Level | When |
+| --- | --- | --- |
+| `jobs.failed` / `jobs.completed` / `jobs.cancelled` | error / info / info | A [long job](docs/Readme_longjobs.md) finished |
+| `tasks.failed` / `tasks.paused` | error / warn | A [scheduled task](docs/Readme_tasks.md) failed all its attempts, or paused itself |
+| `worker.started` | info | The worker finished starting |
+
+Params, all optional: `type` (`"jobs"` gives every `jobs.*`), `level`, `afterId`, `since` (ms), `limit` (100, max 1000). The answer is `{ total, lastId, events }`. To follow the worker, remember `lastId` and ask with `afterId: lastId` next time. Each event has `id`, `at`, `type`, `level`, `subject` (job title or task name) and, where there is one, `message`, `attempts`. Code can add its own with `EVENTLOG.record(type, data, level)`.
+
+Settings: `EVENTLOG_DIR` (default `data/events`), `EVENTLOG_MAX` (default `1000`).
 
 ## Plugins
 

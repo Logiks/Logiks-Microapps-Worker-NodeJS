@@ -44,8 +44,27 @@ fs.readdirSync('./controllers/').forEach(function(file) {
     }
 });
 
+//One line of what happened, for the saved list that worker.events.list gives. No params, no stacks
+function logEvent(prefix, name, p) {
+    const jobs = prefix === "worker.jobs";
+    EVENTLOG.record(`${jobs ? "jobs" : "tasks"}.${name}`, jobs
+        ? { subject: p.title || p.type, id: p.id, jobType: p.type, message: p.error && p.error.message, attempts: p.attempts, progress: p.progress && p.progress.percent }
+        : { subject: p.task, message: p.error, attempts: p.attempts, failures: p.failures },
+        name === "failed" ? "error" : name === "paused" ? "warn" : "info");
+}
+
 async function main() {
     const broker = await BOOSTRAP.start();
+
+    //Tell the cluster when a long job or a scheduled task fails, eg. the AppServer listens to "worker.jobs.failed"
+    for(const [helper, prefix, names] of [[LONGJOBS, "worker.jobs", ["failed", "completed", "cancelled"]], [TASKS, "worker.tasks", ["failed", "paused"]]]) {
+        for(const name of names) {
+            helper.events.on(name, payload => {
+                logEvent(prefix, name, payload);
+                Promise.resolve(broker.broadcast(`${prefix}.${name}`, { nodeID: broker.nodeID, ...payload })).catch(() => {});
+            });
+        }
+    }
 
     await PLUGINS.loadPlugins(broker);
     await PLUGINS.checkDependencies(broker);
@@ -54,6 +73,7 @@ async function main() {
     //after plugins, so their LONGJOBS.register() calls are in place for the jobs left from the last run
     LONGJOBS.resume();
     TASKS.resume();       //after LONGJOBS, a task can start a longjob
+    EVENTLOG.record("worker.started", { subject: LOGIKS_CONFIG.name, message: `v${LOGIKS_CONFIG.version}, pid ${process.pid}` });
 
     BOOSTRAP.connect(broker, async function(connected) {
         if(connected) {

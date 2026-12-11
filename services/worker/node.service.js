@@ -68,7 +68,8 @@ module.exports = {
                         totalMemoryMB: toMB(os.totalmem()),
                         freeMemoryMB: toMB(os.freemem())
                     },
-                    runningJobs: otherJobs().length
+                    runningJobs: otherJobs().length,
+                    longJobs: LONGJOBS.stats()
                 };
             }
         },
@@ -81,6 +82,8 @@ module.exports = {
 
                 const checks = {
                     plugins: { ok: failedPlugins.length === 0, failed: failedPlugins },
+                    longJobs: LONGJOBS.health(),
+                    tasks: TASKS.health(),
                     appServer: { ok: Date.now() - heartbeat < HEARTBEAT_LATE_MS, lastHeartbeat: heartbeat },
                     eventLoop: { ok: loopLag() < SLOW_LOOP_MS, lagMs: loopLag() }
                 };
