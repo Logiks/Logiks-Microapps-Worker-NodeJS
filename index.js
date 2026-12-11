@@ -50,7 +50,11 @@ async function main() {
     await PLUGINS.loadPlugins(broker);
     await PLUGINS.checkDependencies(broker);
     await PLUGINS.activatePlugins(broker);
-    
+
+    //after plugins, so their LONGJOBS.register() calls are in place for the jobs left from the last run
+    LONGJOBS.resume();
+    TASKS.resume();       //after LONGJOBS, a task can start a longjob
+
     BOOSTRAP.connect(broker, async function(connected) {
         if(connected) {
             //Connected to appserver

@@ -10,6 +10,9 @@ const WORKER_COLOR = process.env.WORKER_COLOR || "blue";
 // Heartbeat interval
 const HEARTBEAT_INTERVAL_MS = 10_000;
 
+//Time of the last heartbeat the AppServer answered
+let LAST_HEARTBEAT = 0;
+
 //Error Controller
 class LogiksError extends MoleculerError {
   constructor(message = "Source Not Found", errCode = 404, errShortName = "INTERNAL_ONLY", errObj = {}) {
@@ -24,6 +27,10 @@ module.exports = {
 	initialize: async function() {
         console.log("\n\x1b[32m%s\x1b[0m","MicroApp Initialization Completed");
     },
+
+	lastHeartbeat: function() {
+		return LAST_HEARTBEAT;
+	},
 
 	start: async function() {
 		const broker = new ServiceBroker({
@@ -53,7 +60,15 @@ module.exports = {
 			},
 
 			metrics: true,
-			statistics: true
+			statistics: true,
+
+			//on stop, wait for running requests to finish
+			tracking: {
+				enabled: true,
+				shutdownTimeout: 10_000
+			},
+
+			middlewares: [ACTIVITY.middleware]
 		});
 		
 		// Load all local services
@@ -93,6 +108,7 @@ module.exports = {
 					});
 
 					await BASEAPP.connect(broker);
+					LAST_HEARTBEAT = Date.now();
 
 					broker.logger.info("Worker successfully registered with main broker", a1);
 					break;
@@ -131,6 +147,8 @@ module.exports = {
 							heapUsed: mem.heapUsed
 						}
 					}, { timeout: 3000 });
+
+					LAST_HEARTBEAT = Date.now();
 
 				} catch (err) {
 					broker.logger.warn("⚠️ Heartbeat failed", err.message);

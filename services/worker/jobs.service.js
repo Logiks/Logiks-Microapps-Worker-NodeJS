@@ -1,0 +1,80 @@
+//Monitoring and control of the long running jobs (helpers/longjobs.js) on this worker
+//Called by the AppServer on a specific worker, eg:
+//  ctx.call("worker.jobs.list", { status: "running" }, { nodeID })
+//
+//Not to be confused with worker.node.jobs, which lists the requests running right now.
+
+"use strict";
+
+const STATUSES = ["queued", "running", "retrying", "completed", "failed", "cancelled"];
+
+module.exports = {
+    name: "worker.jobs",
+
+    hooks: {
+        before: {
+            "*": function (ctx) { COMMONS.assertAppServer(ctx); }
+        }
+    },
+
+    actions: {
+        list: {
+            description: "Long jobs on this worker, newest first, without params, state and logs",
+            params: {
+                status: { type: "enum", values: STATUSES, optional: true },
+                type: { type: "string", optional: true },
+                limit: { type: "number", integer: true, min: 1, max: 500, optional: true, convert: true }
+            },
+            handler(ctx) {
+                const { status, type, limit = 100 } = ctx.params;
+                const jobs = LONGJOBS.list({ status, type });
+                return { total: jobs.length, jobs: jobs.slice(0, limit) };
+            }
+        },
+
+        get: {
+            description: "One job with its params, checkpoint state and last log lines",
+            params: { id: "string" },
+            handler(ctx) {
+                return { job: findJob(ctx.params.id) };
+            }
+        },
+
+        stats: {
+            description: "How many jobs are running, waiting and in each status",
+            handler() {
+                return LONGJOBS.stats();
+            }
+        },
+
+        cancel: {
+            description: "Stops a queued, running or retrying job. A running one stops at its next checkpoint step",
+            params: { id: "string" },
+            handler(ctx) {
+                findJob(ctx.params.id);
+                if (!LONGJOBS.cancel(ctx.params.id)) {
+                    throw new LogiksError("Job has already finished", 409, "JOB_NOT_ACTIVE");
+                }
+                return { job: LONGJOBS.get(ctx.params.id) };
+            }
+        },
+
+        retry: {
+            description: "Runs a failed or cancelled job again, from its last checkpoint",
+            params: { id: "string" },
+            handler(ctx) {
+                findJob(ctx.params.id);
+                if (!LONGJOBS.retry(ctx.params.id)) {
+                    throw new LogiksError("Only failed or cancelled jobs can be retried", 409, "JOB_NOT_RETRYABLE");
+                }
+                return { job: LONGJOBS.get(ctx.params.id) };
+            }
+        }
+    }
+};
+
+function findJob(id) {
+    const job = LONGJOBS.get(id);
+    if (!job) throw new LogiksError("Job not found on this worker", 404, "JOB_NOT_FOUND");
+    return job;
+}

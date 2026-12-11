@@ -54,6 +54,11 @@ module.exports = {
 			.map(e => e.name);
 	},
 
+	//logiks.json of a loaded plugin
+	getConfig: function(pluginID) {
+		return PLUGIN_CONFIGS[pluginID]?.CONFIG;
+	},
+
 	getController: function(controllerID) {
 		return APPINDEX.CONTROLLERS[String(controllerID).toUpperCase()];
 	},
