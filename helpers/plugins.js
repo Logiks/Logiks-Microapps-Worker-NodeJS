@@ -46,6 +46,14 @@ module.exports = {
 		return Object.keys(PLUGIN_CATALOG);
 	},
 
+	//Plugin folders on disk, including the ones which failed to load
+	listPluginFolders: function() {
+		return fs.readdirSync(path.join(LOGIKS_CONFIG.ROOT_PATH, "plugins"), { withFileTypes: true })
+			.filter(e => e.isDirectory() && e.name !== "node_modules" && !e.name.startsWith("."))
+			.filter(e => !["z", "x", "y", "temp"].includes(e.name.split("_")[0]))
+			.map(e => e.name);
+	},
+
 	getController: function(controllerID) {
 		return APPINDEX.CONTROLLERS[String(controllerID).toUpperCase()];
 	},
@@ -232,18 +240,6 @@ async function fetchFile(pluginID, folder, file) {
 	} return false;
 }
 
-//Resolves a requested folder/file inside baseDir.
-//Returns null for anything that could leave baseDir, and for hidden files such as .env
-function resolveWithin(baseDir, folder, file) {
-	const parts = [folder || "", file];
-	for(const part of parts) {
-		if(typeof part !== "string" || part.includes("\0") || path.isAbsolute(part)) return null;
-		if(part.split(/[\/\\]/).some(seg => seg.startsWith("."))) return null;
-	}
-	const target = path.resolve(baseDir, ...parts);
-	return target.startsWith(path.resolve(baseDir) + path.sep) ? target : null;
-}
-
 function loadPluginRoutes(broker, pluginName, routeConfig) {
 	// if (!broker.getLocalService(pluginName)) {
 	// 	throw new LogiksError(
@@ -327,7 +323,7 @@ function loadPluginRoutes(broker, pluginName, routeConfig) {
 				ctx.params.file.replace('_mapp', '').replace('.js', ".jsx"),
 			].filter((value, index, self) => {
 				return self.indexOf(value) === index;
-			}).map(file => resolveWithin(pluginDir, ctx.params.folder, file));
+			}).map(file => COMMONS.resolveWithin(pluginDir, ctx.params.folder, file));
 			// log_info("FILES", FILES);
 			
 			if(ctx.params?.params?.recache || ctx.params?.params?.recache==="true") {
@@ -355,7 +351,7 @@ function loadPluginRoutes(broker, pluginName, routeConfig) {
 								if(temp) sourceData = temp;
 							} catch(e) {log_error(e)}
 							try {
-								const fileScript = resolveWithin(pluginDir, ctx.params.folder, ctx.params.file.replace('.json', '.js'));
+								const fileScript = COMMONS.resolveWithin(pluginDir, ctx.params.folder, ctx.params.file.replace('.json', '.js'));
 								if(fs.existsSync(fileScript)) {
 									var scriptData = fs.readFileSync(fileScript, "utf8");
 									sourceData.script = Buffer.from(scriptData).toString('base64');
@@ -391,7 +387,7 @@ function loadPluginRoutes(broker, pluginName, routeConfig) {
 		},
 		async handler(ctx) {
 			const wwwDir = path.join(LOGIKS_CONFIG.ROOT_PATH, "plugins", pluginName, "www");
-			const sourceFile = resolveWithin(wwwDir, ctx.params.folder, ctx.params.file);
+			const sourceFile = COMMONS.resolveWithin(wwwDir, ctx.params.folder, ctx.params.file);
 
 			if(sourceFile && fs.existsSync(sourceFile)) {
 				return fs.readFileSync(sourceFile, "utf8");
@@ -411,7 +407,7 @@ function loadPluginRoutes(broker, pluginName, routeConfig) {
 		},
 		async handler(ctx) {
 			const assetsDir = path.join(LOGIKS_CONFIG.ROOT_PATH, "assets");
-			const sourceFile = resolveWithin(assetsDir, ctx.params.folder, ctx.params.file);
+			const sourceFile = COMMONS.resolveWithin(assetsDir, ctx.params.folder, ctx.params.file);
 
 			if(sourceFile && fs.existsSync(sourceFile)) {
 				return fs.readFileSync(sourceFile, "utf8");

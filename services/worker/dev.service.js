@@ -48,7 +48,7 @@ module.exports = {
                 rules: { type: "array", optional: true }
             },
             handler(ctx) {
-                const results = pluginFolders().map(plugin => validate(plugin, ctx.params.rules));
+                const results = PLUGINS.listPluginFolders().map(plugin => validate(plugin, ctx.params.rules));
                 return {
                     status: results.some(r => r.status === "fail") ? "fail" : "pass",
                     plugins: results
@@ -63,7 +63,7 @@ module.exports = {
             },
             handler(ctx) {
                 if (ctx.params.plugin) assertPlugin(ctx.params.plugin);
-                const plugins = ctx.params.plugin ? [ctx.params.plugin] : pluginFolders();
+                const plugins = ctx.params.plugin ? [ctx.params.plugin] : PLUGINS.listPluginFolders();
                 const queries = plugins.flatMap(findQueries);
 
                 return {
@@ -102,16 +102,8 @@ module.exports = {
 // Plugin files
 //-------------------------
 
-//Read from disk, so that plugins which failed to load are also checked
-function pluginFolders() {
-    return fs.readdirSync(path.join(LOGIKS_CONFIG.ROOT_PATH, "plugins"), { withFileTypes: true })
-        .filter(e => e.isDirectory() && e.name !== "node_modules" && !e.name.startsWith("."))
-        .filter(e => !["z", "x", "y", "temp"].includes(e.name.split("_")[0]))
-        .map(e => e.name);
-}
-
 function assertPlugin(plugin) {
-    if (!pluginFolders().includes(plugin)) {
+    if (!PLUGINS.listPluginFolders().includes(plugin)) {
         throw new LogiksError("Plugin not found", 404, "PLUGIN_NOT_FOUND", { plugin });
     }
 }
@@ -212,7 +204,7 @@ function checkExpress(files, config, add) {
 
 //All plugins share one node_modules, so versions must agree
 function checkDependencies(plugin, config, add) {
-    pluginFolders().filter(other => other !== plugin).forEach(other => {
+    PLUGINS.listPluginFolders().filter(other => other !== plugin).forEach(other => {
         const otherDeps = readJSON(other, "logiks.json")?.dependencies || {};
 
         _.each(config?.dependencies, (version, name) => {

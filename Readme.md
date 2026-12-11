@@ -50,6 +50,7 @@ cp env_sample .env
 | `PLUGIN_LOG_LEVEL` | Plugin log level (`error`, `warn`, `info`, `debug`, `trace`). | `error` |
 | `ENABLE_DBMIGRATION` | When `true`, runs plugin DB migrations after connecting. | `false` |
 | `ENABLE_PLUGINS_INSTALL_DEPS` | When `true`, installs each plugin's declared npm dependencies on boot. | `true` |
+| `ENABLE_FILE_EDIT` | When `true`, the AppServer can add, change and delete plugin, asset and www files on this worker through `worker.files`. | `false` |
 | `NAMESPACE` | *(optional)* Plugin namespace. Defaults to `default`. | `default` |
 | `WORKER_COLOR` | *(optional)* Blue/green deployment color. Defaults to `blue`. | `blue` |
 
