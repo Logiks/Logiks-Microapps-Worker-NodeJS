@@ -94,8 +94,8 @@ npm run deploy_production   # same, with --env production
 ├── env_sample            # Sample environment configuration
 ├── helpers/              # Globally available helpers (boostrap, plugins, baseapp, commons, jitcompiler, longjobs, tasks)
 ├── controllers/          # Controllers auto-loaded and initialized at boot
-├── services/             # Local Moleculer services (*.service.js), including the worker.* control services
-├── docs/                 # Guides: Express bridge, long jobs, scheduled tasks
+├── services/             # Local Moleculer services (*.service.js), including the worker.* control services (node, files, plugins, dev, jobs, tasks)
+├── docs/                 # Guides: plugins, Express bridge, long jobs, scheduled tasks
 ├── test/                 # npm test
 ├── data/                 # Runtime data (long jobs, scheduled tasks), not in git
 ├── plugins/              # Hot-loaded microapps (each with its own logiks.json)
@@ -124,6 +124,8 @@ Params, all optional: `type` (`"jobs"` gives every `jobs.*`), `level`, `afterId`
 Settings: `EVENTLOG_DIR` (default `data/events`), `EVENTLOG_MAX` (default `1000`).
 
 ## Plugins
+
+> **Building a plugin? Start with [docs/Readme_plugins.md](docs/Readme_plugins.md)**, a complete guide with a working example.
 
 Each subfolder of [plugins/](plugins/) is a microapp. A plugin is recognised only if it contains a `logiks.json` config file. Folders prefixed with `z_`, `x_`, `temp_` (and `node_modules`) are skipped.
 

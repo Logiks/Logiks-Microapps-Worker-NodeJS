@@ -343,6 +343,12 @@ function loadPluginRoutes(broker, pluginName, routeConfig) {
 					var ext = FILES[i].split(".");
           			ext = ext[ext.length - 1];
 
+					//the .js may be a copy made from a .jsx earlier, if the .jsx was edited since, make it again
+					if(ext=="js") {
+						const jsx = newerJsx(FILES[i]);
+						if(jsx) return await JITCOMPILER.compileJSX(jsx);
+					}
+
 					switch(ext) {
 						case "jsx":
 							const jsContent = await JITCOMPILER.compileJSX(FILES[i]);
@@ -486,6 +492,16 @@ function loadPluginRoutes(broker, pluginName, routeConfig) {
 	var serviceSchema2 = _.cloneDeep(serviceSchema);
 	serviceSchema2.name = serviceSchema2.name.toLowerCase();
 	broker.createService(serviceSchema2);
+}
+
+//The .jsx next to a .js file, only when it was changed after the .js was made. A .js with no .jsx is left alone
+function newerJsx(jsFile) {
+	const jsxFile = jsFile.replace(/\.js$/, ".jsx");
+	try {
+		return fs.statSync(jsxFile).mtimeMs > fs.statSync(jsFile).mtimeMs ? jsxFile : null;
+	} catch(e) {
+		return null;
+	}
 }
 
 async function runAction(ctx, config, path, rPath) {
