@@ -5,7 +5,7 @@
 const os = require("os");
 
 module.exports = {
-    name: "admin.node",
+    name: "worker.node",
 
     actions: {
         stats: {

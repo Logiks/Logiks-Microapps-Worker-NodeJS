@@ -46,6 +46,10 @@ module.exports = {
 		return Object.keys(PLUGIN_CATALOG);
 	},
 
+	getController: function(controllerID) {
+		return APPINDEX.CONTROLLERS[String(controllerID).toUpperCase()];
+	},
+
 	listPluginPolicies: function() {
 		return PLUGIN_POLICIES;
 	},

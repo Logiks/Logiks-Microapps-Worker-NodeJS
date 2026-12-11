@@ -8,7 +8,7 @@ const path = require("path");
 const fsPromise = require("fs").promises;
 
 module.exports = {
-    name: "admin.files",
+    name: "worker.files",
 
     actions: {
         stats: {

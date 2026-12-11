@@ -78,7 +78,7 @@ npm run deploy_production   # same, with --env production
 ├── env_sample            # Sample environment configuration
 ├── helpers/              # Globally available helpers (boostrap, plugins, baseapp, commons, jitcompiler)
 ├── controllers/          # Controllers auto-loaded and initialized at boot
-├── services/             # Local Moleculer services (*.service.js), including admin services
+├── services/             # Local Moleculer services (*.service.js), including the worker.* control services
 ├── plugins/              # Hot-loaded microapps (each with its own logiks.json)
 └── www/                  # Static assets
 ```
