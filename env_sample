@@ -6,3 +6,9 @@ PLUGIN_LOG_LEVEL=error
 ENABLE_DBMIGRATION=false
 ENABLE_PLUGINS_INSTALL_DEPS=true
 ENABLE_FILE_EDIT=false
+
+# Optional, see docs/Readme_longjobs.md and docs/Readme_tasks.md
+# LONGJOBS_DIR=data/longjobs
+# LONGJOBS_CONCURRENCY=2
+# LONGJOBS_KEEP_DAYS=7
+# TASKS_DIR=data/tasks
