@@ -16,6 +16,10 @@ let LAST_HEARTBEAT = 0;
 //Set once connected, registers this worker with the AppServer
 let REGISTER = null;
 
+//Set once connected, runs the graceful drain
+let SHUTDOWN = null;
+let SIGNALS_HOOKED = false;
+
 //Error Controller
 class LogiksError extends MoleculerError {
   constructor(message = "Source Not Found", errCode = 404, errShortName = "INTERNAL_ONLY", errObj = {}) {
@@ -68,7 +72,6 @@ module.exports = {
 			},
 
 			metrics: true,
-			statistics: true,
 
 			//on stop, wait for running requests to finish
 			tracking: {
@@ -85,12 +88,40 @@ module.exports = {
 		return broker;
 	},
 
+	//Stops the heartbeat, drains from the AppServer and stops the broker. Safe to call twice.
+	shutdown: async function(signal = "manual", opts = {}) {
+		return SHUTDOWN ? SHUTDOWN(signal, opts) : undefined;
+	},
+
 	connect: async function(broker, callback) {
-		// -------------------------
-		// SINGLE STARTUP REGISTRATION FUNCTION
-		// -------------------------
-		async function registerWithMainBroker() {
-			const payload = {
+		const RETRY_MIN_MS = Number(process.env.REGISTER_RETRY_MS) || 5000;
+		const RETRY_MAX_MS = Math.max(RETRY_MIN_MS, 60_000);
+
+		let stopping = false;
+		let registering = null;       //the one registration in flight, shared by every caller
+		let started = false;          //node events before broker.start() finished are covered by the startup registration
+		let heartbeatTimer = null;
+		let lastState = null;         //last value given to callback, so it only hears about changes
+
+		function notify(state) {
+			if (lastState === state) return;
+			lastState = state;
+			console.log(state ? "\n\x1b[34m%s\x1b[0m" : "\n\x1b[31m%s\x1b[0m",
+				state ? "MicroApp Started & Connected to Cluster" : "MicroApp Started & But could not connect Cluster");
+			try { callback(state); } catch (e) { log_error("connect callback failed:", e.message); }
+		}
+
+		//Only the AppServer counts: other workers joining or leaving the bus must not trigger anything
+		function isMainNode(node) {
+			return !!(node && Array.isArray(node.services) && node.services.some(s => s.name === "system"));
+		}
+
+		function sleep(ms) {
+			return new Promise(res => { setTimeout(res, ms); });
+		}
+
+		async function buildPayload() {
+			return {
 				nodeID: broker.nodeID,
 				token: process.env.CLUSTER_TOKEN,
 				role: "worker",
@@ -104,13 +135,17 @@ module.exports = {
 				plugins: PLUGINS.listPlugins(),
 				policies: PLUGINS.listPluginPolicies()
 			};
+		}
 
+		async function runRegistration() {
 			let attempt = 0;
+			let delay = RETRY_MIN_MS;
 
-			while (true) {
+			while (!stopping) {
 				attempt++;
 				try {
-					const a1 = await broker.call("system.registerWorker", payload, {
+					//rebuilt each attempt, plugins and menus may have changed while waiting
+					const a1 = await broker.call("system.registerWorker", await buildPayload(), {
 						timeout: 5000,
 						retries: 0
 					});
@@ -119,26 +154,37 @@ module.exports = {
 					LAST_HEARTBEAT = Date.now();
 
 					broker.logger.info("Worker successfully registered with main broker", a1);
-					break;
+					return true;
 				} catch (err) {
-					// log_error("ERROR Registering Application", err);
-					console.error("ERROR Registering Application", err);
-					broker.logger.warn(
-						`⏳ Main broker not ready yet or I am unauthorised due to cluster_token. Retry ${attempt} in 5s...`,
-						err.message
-					);
-					await new Promise(res => setTimeout(res, 5000));
+					let hint = "";
+					if (err && err.type === "SERVICE_NOT_FOUND") {
+						hint = ` (AppServer not visible. This worker speaks protocol ${broker.PROTOCOL_VERSION}; an AppServer on another moleculer version drops its packets, check both run the same one)`;
+					} else if (err && (err.code === 401 || err.code === 403)) {
+						hint = " (rejected by AppServer, check CLUSTER_TOKEN)";
+					}
+					console.error("ERROR Registering Application", err && err.message, hint);
+					broker.logger.warn(`Main broker not ready yet or I am unauthorised. Retry ${attempt} in ${Math.round(delay / 1000)}s...${hint}`);
+
+					await sleep(delay);
+					delay = Math.min(delay * 2, RETRY_MAX_MS);
 				}
 			}
+			return false;
 		}
 
+		//Every trigger (startup, reconnect, AppServer joining) shares one run
+		function registerWithMainBroker() {
+			if (stopping) return Promise.resolve(false);
+			if (!registering) {
+				registering = runRegistration().finally(() => { registering = null; });
+			}
+			return registering;
+		}
 		REGISTER = registerWithMainBroker;
 
 		// -------------------------
 		// HEARTBEAT TO MAIN BROKER
 		// -------------------------
-		let heartbeatTimer = null;
-
 		function startHeartbeat() {
 			if (heartbeatTimer) return;
 
@@ -161,36 +207,55 @@ module.exports = {
 					LAST_HEARTBEAT = Date.now();
 
 				} catch (err) {
-					broker.logger.warn("⚠️ Heartbeat failed", err.message);
+					broker.logger.warn("Heartbeat failed", err.message);
 				}
 			}, HEARTBEAT_INTERVAL_MS);
+			if (heartbeatTimer.unref) heartbeatTimer.unref();
 		}
 
 		// -------------------------
 		// GRACEFUL DRAIN (ROLLING RESTART SAFETY)
 		// -------------------------
-		async function gracefulShutdown(signal) {
-			broker.logger.warn(`🛑 Drain started (${signal}) — notifying main broker...`);
+		let shuttingDown = null;
+		async function gracefulShutdown(signal, opts = {}) {
+			if (shuttingDown) return shuttingDown;        //a second signal waits for the first drain
 
-			try {
-				// 1️⃣ Tell main broker to stop routing traffic here
-				await broker.call("system.drainWorker", {
-					nodeID: broker.nodeID
-				}, { timeout: 5000 });
+			shuttingDown = (async () => {
+				const exit = opts.exit !== false ? (code => process.exit(code)) : (() => {});
+				stopping = true;
+				if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
 
-				broker.logger.info("⏱ Waiting for in-flight requests to complete...");
-				await broker.stop();
+				broker.logger.warn(`Drain started (${signal}), notifying main broker...`);
 
-				broker.logger.info("🚫 Worker drained & stopped safely");
-				process.exit(0);
-			} catch (err) {
-				broker.logger.error("❌ Drain failed", err);
-				process.exit(1);
-			}
+				let code = 0;
+				try {
+					//Tell main broker to stop routing traffic here
+					await broker.call("system.drainWorker", { nodeID: broker.nodeID }, { timeout: 5000 });
+				} catch (err) {
+					broker.logger.error("Drain notice failed, stopping anyway", err.message);
+					code = 1;
+				}
+
+				try {
+					broker.logger.info("Waiting for in-flight requests to complete...");
+					await broker.stop();       //always, so running requests still finish
+					broker.logger.info("Worker stopped" + (code ? " without a clean drain" : " safely"));
+				} catch (err) {
+					broker.logger.error("Stopping the broker failed", err.message);
+					code = 1;
+				}
+				exit(code);
+				return code;
+			})();
+			return shuttingDown;
 		}
+		SHUTDOWN = gracefulShutdown;
 
-		process.on("SIGINT", gracefulShutdown);
-		process.on("SIGTERM", gracefulShutdown);
+		if (!SIGNALS_HOOKED) {
+			SIGNALS_HOOKED = true;
+			process.on("SIGINT", () => SHUTDOWN && SHUTDOWN("SIGINT"));
+			process.on("SIGTERM", () => SHUTDOWN && SHUTDOWN("SIGTERM"));
+		}
 
 		// -------------------------
 		// AUTO RE-REGISTER ON RECONNECT
@@ -198,74 +263,43 @@ module.exports = {
 		function setupReconnectListener() {
 			// Transporter exists AFTER broker.start()
 			const tx = broker.transit && broker.transit.tx;
-			if (!tx) {
-				broker.logger.warn("⚠️ Transport TX not ready yet");
-				return;
-			}
-
-			const client = tx.client;
+			const client = tx && tx.client;
 			if (client && client.on) {
-				// For NATS / MQTT / Redis / AMQP
-				client.on("reconnect", async () => {
-					broker.logger.warn("🔄 Transporter reconnected — re-registering worker...");
-					await registerWithMainBroker();
-				});
-
-				client.on("connect", async () => {
-					broker.logger.warn("🔌 Transporter connected — ensuring registration...");
-					await registerWithMainBroker();
+				// For NATS / MQTT / AMQP. Startup is covered by the first registration
+				client.on("reconnect", () => {
+					broker.logger.warn("Transporter reconnected, re-registering worker...");
+					registerWithMainBroker();
 				});
 			}
 		}
 
-		let BROKER_CONNECTED = false;
-		// Start worker
-		broker.start().then(async () => {
-			broker.logger.info("MicroApp Started & Connected to Cluster");
+		broker.logger.info(`Moleculer ${broker.MOLECULER_VERSION}, protocol ${broker.PROTOCOL_VERSION}`);
 
-			await registerWithMainBroker();   // Startup registration
-			startHeartbeat();                 // Start health pings
+		broker.localBus.on("$node.connected", payload => {
+			if (!started || !isMainNode(payload.node)) return;
+			broker.logger.info("AppServer connected:", payload.node.id);
+			registerWithMainBroker().then(ok => { if (ok) notify(true); });
+		});
 
-			// Now hook transporter reconnect events
+		broker.localBus.on("$node.disconnected", payload => {
+			if (!isMainNode(payload.node)) return;
+			broker.logger.warn("AppServer disconnected:", payload.node.id);
+			notify(false);
+		});
+
+		try {
+			await broker.start();
+			started = true;
+			broker.logger.info("MicroApp Started");
+
 			setupReconnectListener();
+			startHeartbeat();
 
-			BROKER_CONNECTED = true;
-
-			broker.localBus.on("$node.connected", async payload => {
-				BROKER_CONNECTED = true;
-				await registerWithMainBroker();
-				broker.logger.info("Node connected:", payload.node.id);
-
-				console.log("\n\x1b[34m%s\x1b[0m", "MicroApp Started & Connected to Cluster");
-
-				callback(BROKER_CONNECTED);
-			});
-
-			broker.localBus.on("$node.disconnected", async payload => {
-				BROKER_CONNECTED = false;
-				broker.logger.warn("Node disconnected:", payload.node.id);
-
-				console.log("\n\x1b[31m%s\x1b[0m", "MicroApp Started & But could not connect Cluster");
-
-				callback(BROKER_CONNECTED);
-			});
-
-			return 0;
-		})
-		.catch(err => {
-			log_error(`Error occured! ${err.message}`)
-			
-			callback(false);
-		})
-		.finally(a=> {
-			if(BROKER_CONNECTED) {
-				console.log("\n\x1b[34m%s\x1b[0m", "MicroApp Started & Connected to Cluster");
-			} else {
-				console.log("\n\x1b[31m%s\x1b[0m", "MicroApp Started & But could not connect Cluster");
-			}
-			
-			callback(BROKER_CONNECTED);
-		})
+			notify(await registerWithMainBroker());
+		} catch (err) {
+			log_error(`Error occured! ${err.message}`);
+			notify(false);
+		}
 
 		return broker;
 	}

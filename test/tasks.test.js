@@ -12,6 +12,7 @@ global.PLUGINS = {                                   //a plugin with its own tas
     getConfig: () => ({ tasks: [{ name: "sync", handler: "noop", cron: "0 * * * *" }] })
 };
 process.env.TASKS_DIR = dir;
+process.env.INSTANCE_DIR = path.join(dir, "instances");
 process.env.NODE_ID = "test";
 process.env.TASKS_BACKOFF_MS = "20";
 const TASKS = require("../helpers/tasks.js");

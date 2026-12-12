@@ -44,7 +44,8 @@
 //A handler can run again after a crash, so it should be safe to repeat. Throw an error with
 //err.retryable = false to fail the run without retrying.
 //
-//Stored in one file per worker, <TASKS_DIR or root/data/tasks>/<NODE_ID>.json.
+//Stored in one file per worker, <TASKS_DIR or root/data/tasks>/<INSTANCE.id()>.json, which is NODE_ID for a single worker
+//(see helpers/instance.js). The tasks of a worker that stopped are taken over by one that is running.
 
 const fs = require("fs");
 const path = require("path");
@@ -55,6 +56,7 @@ const num = (v, d) => { const n = parseFloat(v); return isNaN(n) ? d : n; };
 const TICK_MAX_MS = 30_000;          //the timer re-checks at least this often, which also covers clock changes
 const BACKOFF_BASE_MS = num(process.env.TASKS_BACKOFF_MS, 2000);
 const BACKOFF_MAX_MS = 60_000;
+const ADOPT_MS = 15_000;            //how often to look for the tasks of a worker that stopped
 const DEFAULT_TIMEOUT_MS = 5 * 60_000;
 const KEEP_DONE_DAYS = 7;            //finished one-time tasks are removed after this
 const MAX_HISTORY = 20;
@@ -99,21 +101,10 @@ const api = module.exports = {
 
 		syncConfig();
 
-		const now = Date.now();
-		let missed = 0;
-		for(const t of TASKS.values()) {
-			if(t.finishedAt && now - t.finishedAt > KEEP_DONE_DAYS * 86400_000) { TASKS.delete(t.name); continue; }
-
-			if(t.running) {                //the worker went down in the middle of a run
-				addHistory(t, { at: t.running.startedAt, trigger: t.running.trigger, status: "interrupted", ms: now - t.running.startedAt, attempts: t.running.attempt });
-				t.running = null;
-				if(t.catchup !== "skip" && t.enabled) { t.nextRun = now; missed++; continue; }
-			}
-			if(t.enabled && t.nextRun && t.nextRun <= now) {
-				if(t.catchup === "skip" && !t.schedule.at) t.nextRun = computeNext(t, now);
-				else missed++;
-			}
-		}
+		const missed = recover(Array.from(TASKS.values()));
+		api.adopt();
+		const t = setInterval(() => api.adopt(), ADOPT_MS);
+		t.unref();
 		save();
 
 		const stop = () => api.shutdown();
@@ -235,6 +226,29 @@ const api = module.exports = {
 	useLockClient: function(client) {
 		if(LOCK && LOCK !== client && typeof LOCK.disconnect === "function") try { LOCK.disconnect(); } catch(_) {}      //the one we made ourselves
 		LOCK = client;
+	},
+
+	//Takes over the saved tasks of workers with the same NODE_ID that are gone, eg. the old process of a pm2 reload.
+	//A task this worker already has under that name stays as it is (the ones from logiks.json are on every worker)
+	adopt: function() {
+		if(STOPPING || !READY) return 0;
+		let n = 0;
+		for(const o of require("./instance").orphans()) {
+			try {
+				const f = path.join(dir(), `${o.id}.json`);
+				let saved;
+				try { saved = JSON.parse(fs.readFileSync(f, "utf8")); } catch(e) { if(e.code !== "ENOENT") console.error(`TASKS: could not read ${f}, left in place:`, e.message); continue; }
+
+				const taken = (saved.tasks || []).filter(t => !TASKS.has(t.name));
+				for(const t of taken) TASKS.set(t.name, t);
+				recover(taken);
+				n += taken.length;
+				save();                                  //ours first, only then the old file may go
+				fs.rmSync(f, { force: true });
+			} finally { o.release(); }
+		}
+		if(n) { console.log("\x1b[32m%s\x1b[0m", `Tasks: took over ${n} task(s) from a worker that stopped`); arm(); }
+		return n;
 	},
 
 	shutdown: function() {
@@ -649,7 +663,7 @@ async function claim(task, scheduledFor) {
 
 	try {
 		const got = await Promise.race([
-			client.set(key, process.env.NODE_ID || "default", "PX", ttl, "NX"),
+			client.set(key, require("./instance").id(), "PX", ttl, "NX"),
 			new Promise((_, reject) => setTimeout(() => reject(new Error("lock timed out")), LOCK_TIMEOUT_MS).unref())
 		]);
 		return got === "OK";
@@ -659,6 +673,26 @@ async function claim(task, scheduledFor) {
 	}
 }
 
+//What a start does with tasks it loaded: drop old finished ones, mark a run cut short, and say what is due. Returns how many are due
+function recover(list) {
+	const now = Date.now();
+	let missed = 0;
+	for(const t of list) {
+		if(t.finishedAt && now - t.finishedAt > KEEP_DONE_DAYS * 86400_000) { TASKS.delete(t.name); continue; }
+
+		if(t.running) {                //the worker went down in the middle of a run
+			addHistory(t, { at: t.running.startedAt, trigger: t.running.trigger, status: "interrupted", ms: now - t.running.startedAt, attempts: t.running.attempt });
+			t.running = null;
+			if(t.catchup !== "skip" && t.enabled) { t.nextRun = now; missed++; continue; }
+		}
+		if(t.enabled && t.nextRun && t.nextRun <= now) {
+			if(t.catchup === "skip" && !t.schedule.at) t.nextRun = computeNext(t, now);
+			else missed++;
+		}
+	}
+	return missed;
+}
+
 // ---------------------------------------------------------------- storage
 
 function dir() {
@@ -666,7 +700,7 @@ function dir() {
 }
 
 function file() {
-	return path.join(dir(), `${process.env.NODE_ID || "default"}.json`);
+	return path.join(dir(), `${require("./instance").id()}.json`);
 }
 
 //temp file then rename, so a crash never leaves a half written file

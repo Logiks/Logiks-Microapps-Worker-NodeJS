@@ -8,6 +8,7 @@ const { spawnSync } = require("child_process");
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "eventlog-"));
 global.LOGIKS_CONFIG = { ROOT_PATH: process.cwd() };
 process.env.EVENTLOG_DIR = dir;
+process.env.INSTANCE_DIR = path.join(dir, "instances");
 process.env.NODE_ID = "test";
 process.env.EVENTLOG_MAX = "5";
 const EVENTLOG = require("../helpers/eventlog.js");
@@ -39,7 +40,7 @@ test("keeps only the last EVENTLOG_MAX events, ids keep growing", () => {
 
 test("survives a restart and carries on numbering", () => {
     const d = fs.mkdtempSync(path.join(os.tmpdir(), "eventlog-restart-"));
-    const code = `global.LOGIKS_CONFIG={ROOT_PATH:process.cwd()};process.env.NODE_ID="r";process.env.EVENTLOG_DIR=${JSON.stringify(d)};
+    const code = `global.LOGIKS_CONFIG={ROOT_PATH:process.cwd()};process.env.NODE_ID="r";process.env.EVENTLOG_DIR=${JSON.stringify(d)};process.env.INSTANCE_DIR=${JSON.stringify(d + "/instances")};
         const E=require("./helpers/eventlog.js");
         E.record("worker.started",{subject:"run"}); const r=E.list(); console.log(JSON.stringify({total:r.total,lastId:r.lastId}));
         process.exit(0);`;                                           //exits like the worker does, the save must still happen
@@ -52,7 +53,7 @@ test("survives a restart and carries on numbering", () => {
 test("an unreadable file is kept aside and the log starts empty", () => {
     const d = fs.mkdtempSync(path.join(os.tmpdir(), "eventlog-bad-"));
     fs.writeFileSync(path.join(d, "r.json"), "{bad");
-    const code = `global.LOGIKS_CONFIG={ROOT_PATH:process.cwd()};process.env.NODE_ID="r";process.env.EVENTLOG_DIR=${JSON.stringify(d)};
+    const code = `global.LOGIKS_CONFIG={ROOT_PATH:process.cwd()};process.env.NODE_ID="r";process.env.EVENTLOG_DIR=${JSON.stringify(d)};process.env.INSTANCE_DIR=${JSON.stringify(d + "/instances")};
         console.log(require("./helpers/eventlog.js").list().total)`;
     assert.equal(spawnSync(process.execPath, ["-e", code]).stdout.toString().trim(), "0");
     assert.ok(fs.readdirSync(d).some(f => f.startsWith("r.json.corrupt-")));

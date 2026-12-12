@@ -127,7 +127,7 @@ write the same key in Redis and only the one that gets it runs:
 
 ## Storage and settings
 
-One file per worker, `<TASKS_DIR>/<NODE_ID>.json` (default `data/tasks/`, ignored by git).
+One file per worker, `<TASKS_DIR>/<NODE_ID>.json` (`<NODE_ID>-1.json` and so on for the other workers that share the `NODE_ID`, a running worker takes over the file of one that stopped, tasks it already has by name stay as they are) (default `data/tasks/`, ignored by git).
 
 | Variable | Description | Default |
 | --- | --- | --- |

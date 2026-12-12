@@ -3,6 +3,7 @@
 const [mode, dir, maxAttempts] = process.argv.slice(2);
 global.LOGIKS_CONFIG = { ROOT_PATH: process.cwd() };
 process.env.LONGJOBS_DIR = dir;
+process.env.INSTANCE_DIR = require("path").join(dir, "instances");
 process.env.NODE_ID = "child";
 process.env.LONGJOBS_BACKOFF_MS = "20";
 const LONGJOBS = require("../../helpers/longjobs.js");

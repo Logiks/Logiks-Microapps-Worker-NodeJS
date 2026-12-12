@@ -21,4 +21,5 @@ EVENT_LOG_EXCLUDE=logs.*,system.request_completed
 # TASKS_LOCK_REDIS=redis://127.0.0.1:6379
 # EVENTLOG_DIR=data/events
 # EVENTLOG_MAX=1000
+# INSTANCE_DIR=data/instances   where workers with the same NODE_ID (pm2 cluster) claim their slot, see helpers/instance.js
 # PLUGINS_WATCH=true      development only: reload a plugin when its server files are saved

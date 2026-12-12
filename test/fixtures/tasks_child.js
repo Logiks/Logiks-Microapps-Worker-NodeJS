@@ -4,6 +4,7 @@ const [mode, dir] = process.argv.slice(2);
 global.LOGIKS_CONFIG = { ROOT_PATH: process.cwd(), tasks: [{ name: "a", handler: "h", every: "1h" }] };
 if (mode === "setup") LOGIKS_CONFIG.tasks.push({ name: "b", handler: "h", every: "1h" });     //removed again in "check"
 process.env.TASKS_DIR = dir;
+process.env.INSTANCE_DIR = require("path").join(dir, "instances");
 process.env.NODE_ID = "child";
 const TASKS = require("../../helpers/tasks.js");
 

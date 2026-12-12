@@ -118,8 +118,10 @@ did not load). It lists the jobs. `worker.node.stats` has the counts as `longJob
 ## Storage and settings
 
 One JSON file per job in `LONGJOBS_DIR` (default `data/longjobs/`, ignored by git). A job belongs to the
-worker with the same `NODE_ID`, which is the one that resumes it. **Do not share a directory between
-workers with the same `NODE_ID`**, both would resume the same jobs.
+worker with the same `NODE_ID`, which is the one that resumes it. Workers that share a `NODE_ID`
+and a directory (pm2 `cluster` with `instances` above 1, or the overlap of a `pm2 reload`) are safe: each one
+claims its own slot (`NODE_ID`, `NODE_ID-1`, ...), see [helpers/instance.js](../helpers/instance.js), and a worker that finds the jobs
+of a slot nobody holds any more takes them over within 15 seconds. Do not share a directory between machines.
 
 | Variable | Description | Default |
 | --- | --- | --- |

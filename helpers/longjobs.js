@@ -45,8 +45,9 @@
 //with err.retryable = false.
 //
 //Storage is one JSON file per job in LONGJOBS_DIR (default <root>/data/longjobs). A job belongs to the
-//worker with the same NODE_ID, which is the one that resumes it. Never share a directory between workers
-//that have the same NODE_ID.
+//worker that started it, which is the one that resumes it. Several workers may share NODE_ID and the directory,
+//each is told apart by INSTANCE.id() (see helpers/instance.js), and one that finds the jobs of a worker that
+//stopped takes them over.
 
 const fs = require("fs");
 const path = require("path");
@@ -63,6 +64,7 @@ const HEALTH_STALL_MS = num(process.env.LONGJOBS_STALL_MIN, 15) * 60_000;       
 const BACKOFF_BASE_MS = num(process.env.LONGJOBS_BACKOFF_MS, 2000);
 const BACKOFF_MAX_MS = 60_000;
 const CHECKPOINT_MS = 1000;       //min gap between disk writes of progress
+const ADOPT_MS = 15_000;          //how often to look for the work of a worker that stopped
 const MAX_LOGS = 200;
 const MAX_ERROR_SAMPLES = 100;
 
@@ -95,62 +97,27 @@ const api = module.exports = {
 		READY = true;
 
 		fs.mkdirSync(dir(), { recursive: true });
-		const nodeID = owner();
-		const cutoff = Date.now() - KEEP_FINISHED_DAYS * 86400_000;
-		let resumed = 0;
-
-		for(const file of fs.readdirSync(dir())) {
-			if(!file.endsWith(".json")) continue;
-			let job;
-			try {
-				job = JSON.parse(fs.readFileSync(path.join(dir(), file), "utf8"));
-			} catch(e) {
-				console.error("LONGJOBS: unreadable job file", file, e.message);
-				continue;
-			}
-			if(job.owner !== nodeID) continue;
-
-			if(!LIVE.includes(job.status)) {
-				if(job.finishedAt && job.finishedAt < cutoff) fs.rmSync(path.join(dir(), file), { force: true });
-				else JOBS.set(job.id, job);
-				continue;
-			}
-			JOBS.set(job.id, job);
-
-			if(job.cancelRequested) {                //cancelled while the worker went down
-				addLog(job, "Cancelled before the restart finished it");
-				finish(job, "cancelled");
-				continue;
-			}
-			if(job.status === "paused" || job.pauseRequested) {
-				if(job.pauseRequested) { job.pauseRequested = false; job.attempts = Math.max(0, job.attempts - 1); }
-				job.status = "paused";
-				persist(job);
-				continue;
-			}
-
-			//a crash counts as an attempt, otherwise a job that kills the worker would be resumed forever
-			if(job.status === "running" && job.attempts >= job.maxAttempts) {
-				job.error = { message: `Worker went down during each of ${job.attempts} attempts`, at: Date.now() };
-				addLog(job, "Not resumed: " + job.error.message);
-				finish(job, "failed");
-				continue;
-			}
-
-			//was running (or waiting) when the worker went down, run again from its checkpoint
-			job.status = "queued";
-			job.resumed = (job.resumed || 0) + 1;
-			addLog(job, `Resumed after restart (#${job.resumed}) from checkpoint`);
-			persist(job);
-			resumed++;
-			enqueue(job.id);
-		}
+		const resumed = scan([owner()]);
+		api.adopt();
+		const t = setInterval(() => api.adopt(), ADOPT_MS);
+		t.unref();
 
 		//a clean stop only needs to flush, a crash is covered by the checkpoints already on disk
 		const stop = () => api.shutdown();
 		process.once("SIGINT", stop);
 		process.once("SIGTERM", stop);
 		console.log("\x1b[32m%s\x1b[0m", `LongJobs ready, resumed ${resumed} job(s)`);
+	},
+
+	//Takes over the jobs of workers with the same NODE_ID that are gone, eg. the old process of a pm2 reload, and runs them
+	adopt: function() {
+		if(STOPPING) return 0;
+		let n = 0;
+		for(const o of require("./instance").orphans()) {
+			try { n += scan([o.id]); } finally { o.release(); }
+		}
+		if(n) console.log("\x1b[32m%s\x1b[0m", `LongJobs: took over ${n} job(s) from a worker that stopped`);
+		return n;
 	},
 
 	register: function(type, fn, opts = {}) {
@@ -562,6 +529,62 @@ function makeContext(job, rt) {
 	return ctx;
 }
 
+//Loads the jobs of these owners and puts the unfinished ones back to work. Returns how many were resumed
+function scan(ids) {
+	const nodeID = owner();
+	const cutoff = Date.now() - KEEP_FINISHED_DAYS * 86400_000;
+	let resumed = 0;
+
+		for(const file of fs.readdirSync(dir())) {
+			if(!file.endsWith(".json")) continue;
+			let job;
+			try {
+				job = JSON.parse(fs.readFileSync(path.join(dir(), file), "utf8"));
+			} catch(e) {
+				console.error("LONGJOBS: unreadable job file", file, e.message);
+				continue;
+			}
+			if(!ids.includes(job.owner)) continue;
+			if(job.owner !== nodeID) { job.owner = nodeID; persist(job); }          //taken over from a worker that is gone
+	
+			if(!LIVE.includes(job.status)) {
+				if(job.finishedAt && job.finishedAt < cutoff) fs.rmSync(path.join(dir(), file), { force: true });
+				else JOBS.set(job.id, job);
+				continue;
+			}
+			JOBS.set(job.id, job);
+	
+			if(job.cancelRequested) {                //cancelled while the worker went down
+				addLog(job, "Cancelled before the restart finished it");
+				finish(job, "cancelled");
+				continue;
+			}
+			if(job.status === "paused" || job.pauseRequested) {
+				if(job.pauseRequested) { job.pauseRequested = false; job.attempts = Math.max(0, job.attempts - 1); }
+				job.status = "paused";
+				persist(job);
+				continue;
+			}
+	
+			//a crash counts as an attempt, otherwise a job that kills the worker would be resumed forever
+			if(job.status === "running" && job.attempts >= job.maxAttempts) {
+				job.error = { message: `Worker went down during each of ${job.attempts} attempts`, at: Date.now() };
+				addLog(job, "Not resumed: " + job.error.message);
+				finish(job, "failed");
+				continue;
+			}
+	
+			//was running (or waiting) when the worker went down, run again from its checkpoint
+			job.status = "queued";
+			job.resumed = (job.resumed || 0) + 1;
+			addLog(job, `Resumed after restart (#${job.resumed}) from checkpoint`);
+			persist(job);
+			resumed++;
+			enqueue(job.id);
+		}
+	return resumed;
+}
+
 // ---------------------------------------------------------------- storage
 
 function dir() {
@@ -569,7 +592,7 @@ function dir() {
 }
 
 function owner() {
-	return process.env.NODE_ID || "default";
+	return require("./instance").id();
 }
 
 //write to a temp file then rename, so a crash never leaves a half written job

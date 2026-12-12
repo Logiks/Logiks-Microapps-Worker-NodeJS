@@ -8,6 +8,7 @@ const { spawnSync } = require("child_process");
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "longjobs-"));
 global.LOGIKS_CONFIG = { ROOT_PATH: process.cwd() };
 process.env.LONGJOBS_DIR = dir;
+process.env.INSTANCE_DIR = path.join(dir, "instances");
 process.env.NODE_ID = "test";
 process.env.LONGJOBS_BACKOFF_MS = "20";
 process.env.LONGJOBS_CONCURRENCY = "2";

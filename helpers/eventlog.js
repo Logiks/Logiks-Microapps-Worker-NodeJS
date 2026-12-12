@@ -5,7 +5,7 @@
 //  EVENTLOG.record("jobs.failed", { subject: "crm.recalculate", message: "boom" }, "error")
 //  EVENTLOG.list({ level: "error", afterId: 120, limit: 50 })
 //
-//Keeps the last EVENTLOG_MAX (1000) events in <EVENTLOG_DIR or root/data/events>/<NODE_ID>.json, so the list
+//Keeps the last EVENTLOG_MAX (1000) events in <EVENTLOG_DIR or root/data/events>/<INSTANCE.id()>.json (NODE_ID for a single worker), so the list
 //survives restarts. Ids go up by one for ever, a client that remembers the last id it saw asks for afterId.
 
 const fs = require("fs");
@@ -69,7 +69,7 @@ function dir() {
 }
 
 function file() {
-	return path.join(dir(), `${process.env.NODE_ID || "default"}.json`);
+	return path.join(dir(), `${require("./instance").id()}.json`);
 }
 
 function load() {
