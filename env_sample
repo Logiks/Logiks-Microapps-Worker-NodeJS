@@ -1,43 +1,18 @@
+# Connection and identity: needed before the worker can reach the AppServer
 NODE_ID=demo1223
 TRANSPORTER=redis://127.0.0.1:6379
 TRANSPORTER_SERIALIZER=Notepack
 CLUSTER_TOKEN=super-secret-cluster-token
+
+# Not settable from the AppServer
 PLUGIN_LOG_LEVEL=error
-ENABLE_DBMIGRATION=false
-ENABLE_PLUGINS_INSTALL_DEPS=true
-ENABLE_FILE_EDIT=false
 # When true, events fired on this worker are sent to the AppServer, which records them in log_sysevents
 ENABLE_EVENT_LOG=false
 EVENT_LOG_EXCLUDE=logs.*,system.request_completed
 
-# Optional, see docs/Readme_longjobs.md and docs/Readme_tasks.md
-# LONGJOBS_DIR=data/longjobs
-# LONGJOBS_CONCURRENCY=2
-# LONGJOBS_KEEP_DAYS=7
-# LONGJOBS_TIMEOUT_MIN=0
-# LONGJOBS_HEALTH_WINDOW_MIN=60
-# LONGJOBS_STALL_MIN=15
-# TASKS_DIR=data/tasks
-# TASKS_LOCK_REDIS=redis://127.0.0.1:6379
-# EVENTLOG_DIR=data/events
-# EVENTLOG_MAX=1000
-# INSTANCE_DIR=data/instances   where workers with the same NODE_ID (pm2 cluster) claim their slot, see helpers/instance.js
-# PLUGINS_WATCH=true      development only: reload a plugin when its server files are saved
+# Kept here so a new worker installs plugin requirements on its first start, before it has any AppServer settings
+ENABLE_PLUGINS_INSTALL_DEPS=true
+ENABLE_DBMIGRATION=true
 
-# Installing plugins (repo, zip, URL) and updating plugins from git. A package runs code, so these are off by default.
-# Also needs ENABLE_FILE_EDIT=true. Plugin requirements from logiks.json are installed with ENABLE_PLUGINS_INSTALL_DEPS=true,
-# database changes are applied with ENABLE_DBMIGRATION=true.
-ENABLE_PLUGIN_INSTALL=false
-# Hosts which packages may come from, comma separated. Empty means any public host.
-PLUGIN_INSTALL_HOSTS=
-# Allow ssh:// git URLs, and hosts on a private network
-PLUGIN_INSTALL_ALLOW_SSH=false
-PLUGIN_INSTALL_ALLOW_PRIVATE=false
-# Update this worker's own code from its git repository (needs PM2, Docker or Kubernetes to start it again)
-ENABLE_APP_UPDATE=false
-
-# Settings from the AppServer (admin > worker settings, table lgks_workers): global, and per NODE_ID which wins over global.
-# They override the values above for ENABLE_FILE_EDIT, ENABLE_PLUGIN_INSTALL, ENABLE_PLUGINS_INSTALL_DEPS, ENABLE_DBMIGRATION,
-# PLUGIN_INSTALL_*, ENABLE_APP_UPDATE, PLUGINS_WATCH, LONGJOBS_* (not the folders), EVENTLOG_MAX. The last ones received are kept in
-# data/config/remote.json and used at the next start. Set false to run only with this file.
-WORKER_REMOTE_CONFIG=true
+# Everything else (file editing, plugin install, database migrations, updates, long jobs, event log size) is set in
+# AppServer > admin > worker settings, see lib/workerconfig.js. Those values override this file.
