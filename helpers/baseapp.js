@@ -59,9 +59,10 @@ module.exports = {
         log_info("CONNECTED_NODES", await listNodes());
     },
 
-    runPluginMigration: async function() {
+    //only: the name of one plugin, to migrate just that one (used after a plugin is installed or updated)
+    runPluginMigration: async function(only) {
         console.log("\n\x1b[33m%s\x1b[0m", `Starting DB-Migration for this Microapp`);
-        const pluginList = PLUGINS.listPlugins();
+        const pluginList = only ? [only] : PLUGINS.listPlugins();
         for(i=0;i<pluginList.length;i++) {
             const pluginID = pluginList[i];
 

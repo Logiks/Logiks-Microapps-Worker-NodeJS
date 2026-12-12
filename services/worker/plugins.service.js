@@ -26,7 +26,9 @@ module.exports = {
             copy: function () { assertEditable(); },
             move: function () { assertEditable(); },
             delete: function () { assertEditable(); },
-            restore: function () { assertEditable(); }
+            restore: function () { assertEditable(); },
+            enable: function () { assertEditable(); },
+            disable: function () { assertEditable(); }
         }
     },
 
@@ -63,6 +65,75 @@ module.exports = {
                 );
 
                 return { file: newest, tables };
+            }
+        },
+
+        list: {
+            description: "All plugin folders, switched on and off, with size, install record and git state",
+            async handler() {
+                const GITOPS = require("../../lib/gitops");
+                const INSTALL = require("../../lib/plugininstall");
+
+                const loaded = new Set(PLUGINS.listPlugins());
+                const folders = fs.readdirSync(pluginsPath(), { withFileTypes: true })
+                    .filter(e => e.isDirectory() && e.name !== "node_modules" && !e.name.startsWith("."));
+
+                const plugins = [];
+                for (const e of folders) {
+                    const dir = path.join(pluginsPath(), e.name);
+                    const enabled = !e.name.startsWith("z_");
+                    const name = enabled ? e.name : e.name.slice(2);
+                    const config = readJSON(path.join(dir, "logiks.json"));
+                    const record = INSTALL.readRecord(name);
+
+                    plugins.push({
+                        name,
+                        enabled,
+                        loaded: enabled && loaded.has(name),
+                        problem: !config ? "logiks.json is missing or not valid" : (enabled && !loaded.has(name) ? "Not loaded, restart the worker or check the plugin" : null),
+                        version: config?.version,
+                        description: config?.description,
+                        author: config?.authors?.[0]?.name,
+                        sizeBytes: folderSize(dir),
+                        installedAt: record?.current?.at || fs.statSync(dir).birthtime.toISOString(),
+                        source: record?.current?.source || null,
+                        git: GITOPS.isRepo(dir) ? await GITOPS.info(dir).catch(e => ({ error: e.message })) : null
+                    });
+                }
+
+                return { plugins: plugins.sort((a, b) => a.name.localeCompare(b.name)) };
+            }
+        },
+
+        enable: {
+            description: "Switch a plugin on again (z_<name> becomes <name>) and load it",
+            params: { plugin: "string" },
+            async handler(ctx) {
+                assertName(ctx.params.plugin);
+                const off = path.join(pluginsPath(), `z_${ctx.params.plugin}`);
+                if (!fs.existsSync(off)) throw new LogiksError("This plugin is not switched off", 404, "PLUGIN_NOT_DISABLED", { plugin: ctx.params.plugin });
+
+                fs.renameSync(off, newPluginPath(ctx.params.plugin));
+                const result = await PLUGINS.reloadPlugin(this.broker, ctx.params.plugin);
+
+                console.log("PLUGIN_ENABLED", ctx.params.plugin, "by", ctx.meta.user?.userId || "unknown");
+                return { status: "success", plugin: ctx.params.plugin, loaded: result.loaded, restartRequired: false };
+            }
+        },
+
+        disable: {
+            description: "Switch a plugin off (<name> becomes z_<name>) and unload it, its files stay",
+            params: { plugin: "string" },
+            async handler(ctx) {
+                const source = pluginDir(ctx.params.plugin);
+                const target = path.join(pluginsPath(), `z_${ctx.params.plugin}`);
+                if (fs.existsSync(target)) throw new LogiksError("A switched off plugin with this name already exists", 409, "PLUGIN_EXISTS", { plugin: ctx.params.plugin });
+
+                fs.renameSync(source, target);
+                await PLUGINS.reloadPlugin(this.broker, ctx.params.plugin);        //its folder is gone, so it is taken away
+
+                console.log("PLUGIN_DISABLED", ctx.params.plugin, "by", ctx.meta.user?.userId || "unknown");
+                return { status: "success", plugin: ctx.params.plugin, restartRequired: false };
             }
         },
 
@@ -220,6 +291,17 @@ function newestSchemaFile(dbschema) {
         .sort((a, b) => fs.statSync(path.join(dbschema, b)).mtimeMs - fs.statSync(path.join(dbschema, a)).mtimeMs);
 
     return files[0] || null;
+}
+
+//Size of a folder in bytes, without node_modules and .git
+function folderSize(dir) {
+    let total = 0;
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (e.name === "node_modules" || e.name === ".git" || e.isSymbolicLink()) continue;
+        const full = path.join(dir, e.name);
+        total += e.isDirectory() ? folderSize(full) : fs.statSync(full).size;
+    }
+    return total;
 }
 
 function changed(ctx, what, plugin, to) {
