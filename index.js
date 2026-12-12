@@ -5,6 +5,9 @@
  * */
 require("dotenv").config();
 
+//Settings the AppServer sent the last time, before any helper reads its environment
+require("./lib/remoteconfig").loadCached();
+
 global._ENV = {SERVICES:[], HELPERS: [], CONTROLLERS: []};
 
 global._ = require("lodash");

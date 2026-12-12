@@ -3,6 +3,7 @@
 const { ServiceBroker } = require("moleculer");
 const { MoleculerError } = require("moleculer").Errors;
 const os = require("os");
+const REMOTECONFIG = require("../lib/remoteconfig");
 
 // Blue/Green deployment flag: "blue" or "green"
 const WORKER_COLOR = process.env.WORKER_COLOR || "blue";
@@ -125,6 +126,7 @@ module.exports = {
 				nodeID: broker.nodeID,
 				token: process.env.CLUSTER_TOKEN,
 				role: "worker",
+				nodeKey: process.env.NODE_ID || "default",
 				meta: broker.metadata,
 				host: os.hostname(),
 				pid: process.pid,
@@ -149,6 +151,9 @@ module.exports = {
 						timeout: 5000,
 						retries: 0
 					});
+
+					//before anything which reads the settings: the migration, the plugin install
+					await REMOTECONFIG.sync(broker);
 
 					await BASEAPP.connect(broker);
 					LAST_HEARTBEAT = Date.now();
@@ -193,7 +198,7 @@ module.exports = {
 					const mem = process.memoryUsage();
 					const load = os.loadavg()[0];
 
-					await broker.call("system.workerHeartbeat", {
+					const answer = await broker.call("system.workerHeartbeat", {
 						nodeID: broker.nodeID,
 						color: WORKER_COLOR,
 						ts: Date.now(),
@@ -201,8 +206,12 @@ module.exports = {
 							load,
 							rss: mem.rss,
 							heapUsed: mem.heapUsed
-						}
+						},
+						config: REMOTECONFIG.state()
 					}, { timeout: 3000 });
+
+					//the AppServer wants other settings than these: fetch them, without holding the next heartbeat
+					if (REMOTECONFIG.isStale(answer && answer.configRev)) REMOTECONFIG.sync(broker);
 
 					LAST_HEARTBEAT = Date.now();
 

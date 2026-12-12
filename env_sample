@@ -35,3 +35,9 @@ PLUGIN_INSTALL_ALLOW_SSH=false
 PLUGIN_INSTALL_ALLOW_PRIVATE=false
 # Update this worker's own code from its git repository (needs PM2, Docker or Kubernetes to start it again)
 ENABLE_APP_UPDATE=false
+
+# Settings from the AppServer (admin > worker settings, table lgks_workers): global, and per NODE_ID which wins over global.
+# They override the values above for ENABLE_FILE_EDIT, ENABLE_PLUGIN_INSTALL, ENABLE_PLUGINS_INSTALL_DEPS, ENABLE_DBMIGRATION,
+# PLUGIN_INSTALL_*, ENABLE_APP_UPDATE, PLUGINS_WATCH, LONGJOBS_* (not the folders), EVENTLOG_MAX. The last ones received are kept in
+# data/config/remote.json and used at the next start. Set false to run only with this file.
+WORKER_REMOTE_CONFIG=true
