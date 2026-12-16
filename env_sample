@@ -14,5 +14,8 @@ EVENT_LOG_EXCLUDE=logs.*,system.request_completed
 ENABLE_PLUGINS_INSTALL_DEPS=true
 ENABLE_DBMIGRATION=true
 
+# How long a call to another node may take (_controller, _helper, _call, ctx.call)
+#CLUSTER_CALL_TIMEOUT_MS=600000
+
 # Everything else (file editing, plugin install, database migrations, updates, long jobs, event log size) is set in
 # AppServer > admin > worker settings, see lib/workerconfig.js. Those values override this file.

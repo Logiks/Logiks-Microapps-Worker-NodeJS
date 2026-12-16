@@ -145,6 +145,12 @@ global.log_error = function(...args) {
 }
 
 
+//Any call to the AppServer may be a long job, so they all get a generous limit. The list_ calls run while
+//the worker connects and stay short.
+function callTimeout(cmdString) {
+    if(cmdString.startsWith("list_")) return 60000;
+    return Number(process.env.CLUSTER_CALL_TIMEOUT_MS) || 600000;
+}
 //calling list_helpers -> gives the list of all available helpers
 //const a = await _helper("_DB.db_query", "SHOW TABLES");
 global._helper = async function(helperString, ...args) {
@@ -157,7 +163,7 @@ global._helper = async function(helperString, ...args) {
     };
     log_info("CALLING_HELPER", helperString);
     const data = await MAIN_BROKER.call("system.helpers", payload, {
-            timeout: 5000,
+            timeout: callTimeout(helperString),
             retries: 0
         });
     if(data.status=="success") {
@@ -178,7 +184,7 @@ global._controller = async function(cmdString, ...args) {
     };
     log_info("CALLING_CONTROLLER", cmdString);
     const data = await MAIN_BROKER.call("system.controllers", payload, {
-            timeout: 5000,
+            timeout: callTimeout(cmdString),
             retries: 0
         });
     if(data.status=="success") {
@@ -193,14 +199,11 @@ global._call = async function(serviceString, ...args) {
     log_info("CALLING_SERVICE", serviceString);
 
     try {
-        // Call signature is (action, params, opts). If args has more than one element, the options object ends up in the wrong position and is ignored.
-        //This is correct one, needs to be tested
-        // const response = await MAIN_BROKER.call(serviceString, args[0], {
-        //         timeout: 5000,
-        //         retries: 0
-        //     });
-        const response = await MAIN_BROKER.call(serviceString, ...args, {
-                timeout: 5000,
+        //_call(action, params, opts). Both are always passed on, so the options never land in the params slot
+        const [params = {}, opts = {}] = args;
+        const response = await MAIN_BROKER.call(serviceString, params, {
+                timeout: callTimeout(serviceString),
+                ...opts,
                 retries: 0
             });
         

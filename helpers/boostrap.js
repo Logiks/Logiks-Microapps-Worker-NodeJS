@@ -66,10 +66,13 @@ module.exports = {
 			// logger: console,
 			logLevel: process.env.PLUGIN_LOG_LEVEL,//"info",
 
-			requestTimeout: 10_000,
+			requestTimeout: Number(process.env.CLUSTER_CALL_TIMEOUT_MS) || 600000,
 			retryPolicy: {
 				enabled: true,
-				retries: 3
+				retries: 3,
+				//Only retry what never ran. A timed out or dropped request may still be running, and a retry
+				//would run it again and duplicate its writes
+				check: (err) => ["SERVICE_NOT_FOUND", "SERVICE_NOT_AVAILABLE", "QUEUE_FULL"].includes(err?.type)
 			},
 
 			metrics: true,
